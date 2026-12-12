@@ -18,7 +18,6 @@ EnvironmentFile=-@HOME@/.config/yuuyake/collector.env
 ExecStart=/usr/bin/python3 -m yuuyake collect backfill --days 2
 TimeoutStartSec=3h
 Nice=10
-CPUAccounting=yes
 MemoryAccounting=yes
 MemoryMax=200M
 NoNewPrivileges=yes

@@ -23,7 +23,6 @@ ExecStart=/usr/bin/python3 -m yuuyake collect run
 Restart=always
 RestartSec=10
 TimeoutStopSec=60
-CPUAccounting=yes
 MemoryAccounting=yes
 # 常驻约 30–40 MB；e2-small 只有 2 GB 内存，封顶避免影响同机其他服务
 MemoryHigh=120M

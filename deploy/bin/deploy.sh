@@ -29,7 +29,7 @@ exec 9>"$ROOT/.ops.lock"
 flock -w 600 9 || { echo "另一个部署仍在进行" >&2; exit 1; }
 
 if [ ! -d "$APP/.git" ]; then
-  git init -q "$APP"
+  git init -q -b main "$APP"
   git -C "$APP" remote add origin "$REMOTE"
 fi
 cd "$APP"
@@ -38,7 +38,7 @@ switched=0
 
 healthy() {
   for _ in $(seq 1 30); do
-    if curl -fsS -o /dev/null --max-time 2 "$HEALTH"; then return 0; fi
+    if curl -fs -o /dev/null --max-time 2 "$HEALTH"; then return 0; fi
     sleep 1
   done
   return 1

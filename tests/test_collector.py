@@ -117,7 +117,9 @@ class CycleTest(TempDataMixin, unittest.TestCase):
                 self.assertEqual(path.exists(), s != missing, s)
             r2 = col.run_cycle(now + timedelta(minutes=1))
             self.assertEqual(r2.frames_new, 0)
-            col.run_cycle(now + timedelta(minutes=2))
+            with self.assertLogs("yuuyake.collector.service", "WARNING") as logs:
+                col.run_cycle(now + timedelta(minutes=2))  # 第 3 次仍是占位图，记警告
+            self.assertIn("invalid after 3 attempts", logs.output[0])
             calls_before = len(client.calls)
             col.run_cycle(now + timedelta(minutes=3))  # 第 4 轮不再重试那张占位图
             self.assertEqual(len(client.calls) - calls_before, 1)
@@ -229,6 +231,7 @@ class HealthAndStatsTest(TempDataMixin, unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5)
             self.assertEqual(ctx.exception.code, 503)
+            ctx.exception.close()
         finally:
             server.shutdown()
             server.server_close()
