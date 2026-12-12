@@ -31,8 +31,8 @@ class Settings:
     poll_interval_s: int = 60
     poll_offset_s: int = 20
     tail_min: int = 15
-    sunrise: WindowSpec = WindowSpec(60, 40)
-    sunset: WindowSpec = WindowSpec(40, 60)
+    sunrise: WindowSpec = WindowSpec(20, 15)
+    sunset: WindowSpec = WindowSpec(20, 15)
     user_agent: str = "Mozilla/5.0 (compatible; skycam-archiver/0.1)"
     max_rps: float = 4.0
     workers: int = 4
@@ -40,6 +40,7 @@ class Settings:
     health_host: str = "127.0.0.1"
     health_port: int = 8790
     min_free_gb: float = 2.0
+    raw_retention_days: int = 30
     include: list[str] = field(default_factory=list)
     exclude: list[str] = field(default_factory=list)
     backfill_max_rps: float = 2.0
@@ -85,6 +86,7 @@ def load_settings(config_path: str | Path | None = None, env: dict[str, str] | N
         health_host=health.get("host", base.health_host),
         health_port=int(env.get("YUUYAKE_HEALTH_PORT") or health.get("port", base.health_port)),
         min_free_gb=float(storage.get("min_free_gb", base.min_free_gb)),
+        raw_retention_days=int(doc.get("retention", {}).get("raw_days", base.raw_retention_days)),
         include=[str(c) for c in cams.get("include", [])],
         exclude=[str(c) for c in cams.get("exclude", [])],
         backfill_max_rps=float(backfill.get("max_rps", base.backfill_max_rps)),

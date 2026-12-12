@@ -7,6 +7,8 @@
 
 上游每 2 分钟出一帧，所以每分钟轮询意味着每帧最迟约 1 分钟被发现；
 列表覆盖最近 1 小时，短暂重启或网络抖动不会丢帧，更长的中断由 backfill 补。
+
+保留策略也在这里执行：启动时和每个 JST 日期第一轮之后，删除超出 ``raw_days`` 的原图日期目录。
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from yuuyake.httpclient import HttpClient, HttpError
 from yuuyake.jpeg import InvalidImage, jpeg_size
 from yuuyake.settings import Settings
 from yuuyake.sources import jma_volcam
-from yuuyake.timeutil import JST, iso_utc, utcnow
+from yuuyake.timeutil import JST, iso_utc, jst_date, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -198,6 +200,28 @@ class Collector:
         return True, new, invalid, nbytes, error
 
 
+def apply_retention(settings: Settings, store: FrameStore, status: Status, now: datetime) -> None:
+    """删除过期原图；失败只记日志，不影响采集。"""
+    if settings.raw_retention_days <= 0:
+        return
+    try:
+        result = store.purge_raw(settings.raw_retention_days, jst_date(now))
+    except OSError as exc:
+        log.error("retention failed: %s", exc)
+        status.record_error(None, f"retention failed: {exc}")
+        return
+    status.last_purge = {"time_utc": iso_utc(now), **result.as_dict()}
+    if result.dirs or result.rows_marked:
+        log.info(
+            "retention: removed %d day dirs (%d files, %.1f MB) before %s, marked %d index rows",
+            len(result.dirs),
+            result.files,
+            result.bytes / 1e6,
+            result.cutoff_date,
+            result.rows_marked,
+        )
+
+
 def _next_tick(now: datetime, interval_s: int, offset_s: int) -> datetime:
     base = now.replace(second=0, microsecond=0) + timedelta(seconds=offset_s)
     while base <= now:
@@ -228,7 +252,7 @@ def run_service(settings: Settings) -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     log.info(
-        "collector started: %d cameras, data dir %s, sunrise -%d/+%d min, sunset -%d/+%d min, poll %ds",
+        "collector started: %d cameras, data dir %s, sunrise -%d/+%d min, sunset -%d/+%d min, poll %ds, keep raw %d days",
         len(cameras),
         settings.data_dir,
         settings.sunrise.before_min,
@@ -236,9 +260,11 @@ def run_service(settings: Settings) -> int:
         settings.sunset.before_min,
         settings.sunset.after_min,
         settings.poll_interval_s,
+        settings.raw_retention_days,
     )
     status_file = settings.data_dir / "state" / "status.json"
     last_idle_log: datetime | None = None
+    purged_for = None  # 已执行保留策略的 JST 日期
     try:
         while not stop.is_set():
             now = utcnow()
@@ -248,6 +274,9 @@ def run_service(settings: Settings) -> int:
                 log.exception("cycle failed")
                 status.record_error(None, f"cycle failed: {exc!r}")
                 res = None
+            if purged_for != jst_date(now):
+                apply_retention(settings, store, status, now)
+                purged_for = jst_date(now)
             status.heartbeat()
             try:
                 status.write_file(status_file)

@@ -3,7 +3,8 @@
   collect run        常驻采集（systemd 服务）
   collect once       立即跑一轮（调试）
   collect backfill   按 URL 补采已结束窗口中缺失的帧
-  collect stats      统计已采集数据并估算一年的硬盘占用
+  collect stats      统计已采集数据并估算硬盘占用
+  collect prune      按保留策略删除过期原图（常驻服务每天自动执行）
   catalog build-jma  从气象厅重建相机目录
   catalog list       列出相机及朝向
   windows            查看某天各相机的采集窗口
@@ -114,6 +115,20 @@ def cmd_collect_stats(args, settings: Settings) -> int:
     return 0
 
 
+def cmd_collect_prune(args, settings: Settings) -> int:
+    from yuuyake.collector.store import FrameStore
+
+    days = settings.raw_retention_days if args.days is None else args.days
+    if days <= 0:
+        print("保留天数为 0：不删除任何原图")
+        return 0
+    store = FrameStore(settings.data_dir)
+    result = store.purge_raw(days, jst_date(utcnow()), dry_run=args.dry_run)
+    store.close()
+    print(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_catalog_build(args, settings: Settings) -> int:
     from yuuyake.sources import jma_volcam
 
@@ -191,7 +206,11 @@ def build_parser() -> argparse.ArgumentParser:
     bf.add_argument("--camera", action="append", help="只处理这些 code，可重复")
     bf.add_argument("--event", choices=["sunrise", "sunset"], action="append", help="只补某类窗口")
     bf.set_defaults(func=cmd_collect_backfill)
-    collect.add_parser("stats", help="统计数据量并估算一年占用").set_defaults(func=cmd_collect_stats)
+    collect.add_parser("stats", help="统计数据量并估算硬盘占用").set_defaults(func=cmd_collect_stats)
+    prune = collect.add_parser("prune", help="按保留策略删除过期原图")
+    prune.add_argument("--days", type=int, help="保留最近几个 JST 日期（默认取配置 [retention] raw_days）")
+    prune.add_argument("--dry-run", action="store_true", help="只统计，不删除")
+    prune.set_defaults(func=cmd_collect_prune)
 
     cat = sub.add_parser("catalog", help="相机目录").add_subparsers(dest="sub", required=True)
     build = cat.add_parser("build-jma", help="从气象厅重建相机目录")

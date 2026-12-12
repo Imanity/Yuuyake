@@ -11,12 +11,12 @@ tail_min = 15
 
 # 采集窗口：相对各相机所在地的日出 / 日落时刻（分钟）。
 [windows.sunrise]
-before_min = 60
-after_min = 40
+before_min = 20
+after_min = 15
 
 [windows.sunset]
-before_min = 40
-after_min = 60
+before_min = 20
+after_min = 15
 
 [http]
 # 默认不含任何个人信息；如需让上游联系到你，在部署环境设置 YUUYAKE_USER_AGENT。
@@ -33,6 +33,11 @@ port = 8790
 [storage]
 # 剩余空间低于此值（GB）时暂停写入，健康检查转为失败。
 min_free_gb = 2.0
+
+[retention]
+# 原图只保留最近这么多个 JST 日期（含今天），更早的日期目录整目录删除；0 表示不删。
+# 只作用于 raw/：索引（frames.sqlite）、派生结果（derived/，如火烧云指数打分）和标注（labels/）永久保留。
+raw_days = 30
 
 [cameras]
 # 只采集这些 code；为空表示目录里所有启用且有图像的相机。

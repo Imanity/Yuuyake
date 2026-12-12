@@ -8,21 +8,25 @@
 
 原图只写一次（先写临时文件再原子改名），之后不修改；后续阶段的派生数据放在 ``derived/``，
 标注放在 ``labels/``，都以 ``(camera_id, ts_utc)`` 关联本索引。
+
+保留策略：原图只保留最近 ``raw_days`` 个 JST 日期，过期的日期目录整目录删除，
+索引里对应的行保留、并记下 ``purged_utc``；索引、派生结果和标注永久保留。
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import sqlite3
 import threading
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from yuuyake.timeutil import iso_utc, utcnow
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # 2：frames 增加 purged_utc
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -46,6 +50,7 @@ CREATE TABLE IF NOT EXISTS frames (
     url                TEXT NOT NULL,
     fetched_utc        TEXT NOT NULL,
     via                TEXT NOT NULL,   -- live | backfill
+    purged_utc         TEXT,            -- 原图按保留策略删除的时刻；NULL 表示原图还在
     PRIMARY KEY (camera_id, ts_utc)
 );
 CREATE INDEX IF NOT EXISTS frames_event ON frames (event_date, event, camera_id);
@@ -61,6 +66,32 @@ CREATE TABLE IF NOT EXISTS windows (
     PRIMARY KEY (camera_id, event_date, event)
 );
 """
+
+
+_FRAME_COLUMNS = (
+    "camera_id, ts_utc, stamp, source, code, event, event_date, minutes_from_event, sun_elev_deg, sun_az_deg, "
+    "path, bytes, sha256, width, height, same_as_prev, url, fetched_utc, via"
+)
+
+
+@dataclass(frozen=True)
+class PurgeResult:
+    cutoff_date: str  # 早于该 JST 日期（不含）的原图被删除
+    dirs: list[str]
+    files: int
+    bytes: int
+    rows_marked: int
+    dry_run: bool = False
+
+    def as_dict(self) -> dict:
+        return {
+            "cutoff_date": self.cutoff_date,
+            "dirs": self.dirs,
+            "files": self.files,
+            "mb": round(self.bytes / 1e6, 1),
+            "rows_marked": self.rows_marked,
+            "dry_run": self.dry_run,
+        }
 
 
 @dataclass(frozen=True)
@@ -84,8 +115,19 @@ class FrameStore:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.executescript(_SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """按 meta.schema_version 逐级升级；新库直接是最新结构。"""
+        row = self._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        version = int(row[0]) if row else SCHEMA_VERSION
+        columns = {r[1] for r in self._conn.execute("PRAGMA table_info(frames)")}
+        if version < 2 and "purged_utc" not in columns:
+            self._conn.execute("ALTER TABLE frames ADD COLUMN purged_utc TEXT")
         self._conn.execute(
-            "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),)
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(SCHEMA_VERSION),),
         )
 
     def close(self) -> None:
@@ -155,7 +197,8 @@ class FrameStore:
             ).fetchone()
             same = bool(prev and prev[0] == digest)
             cur = self._conn.execute(
-                "INSERT OR IGNORE INTO frames VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT OR IGNORE INTO frames ({_FRAME_COLUMNS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     camera_id,
                     ts,
@@ -181,6 +224,41 @@ class FrameStore:
         if cur.rowcount == 0:
             return None
         return FrameRecord(camera_id=camera_id, ts_utc=ts, path=rel, bytes=len(data), same_as_prev=same)
+
+    def purge_raw(self, keep_days: int, today: date, *, dry_run: bool = False) -> PurgeResult:
+        """删除早于「今天往前数第 keep_days 个日期」的原图日期目录，并在索引里标记。
+
+        keep_days=30 时保留 today-29 … today 共 30 个 JST 日期。只动 ``raw/``。
+        """
+        cutoff = date.fromordinal(today.toordinal() - keep_days + 1)
+        cutoff_dir = cutoff.strftime("%Y%m%d")
+        dirs: list[str] = []
+        files = nbytes = 0
+        raw = self.data_dir / "raw"
+        for source_dir in sorted(p for p in raw.iterdir() if p.is_dir()) if raw.exists() else []:
+            for day_dir in sorted(p for p in source_dir.iterdir() if p.is_dir()):
+                name = day_dir.name
+                if not (len(name) == 8 and name.isdigit() and name < cutoff_dir):
+                    continue
+                for f in day_dir.rglob("*"):
+                    if f.is_file():
+                        files += 1
+                        nbytes += f.stat().st_size
+                dirs.append(f"{source_dir.name}/{name}")
+                if not dry_run:
+                    shutil.rmtree(day_dir)
+        rows = 0
+        with self._lock:
+            if dry_run:
+                rows = self._conn.execute(
+                    "SELECT COUNT(*) FROM frames WHERE event_date < ? AND purged_utc IS NULL", (cutoff.isoformat(),)
+                ).fetchone()[0]
+            else:
+                rows = self._conn.execute(
+                    "UPDATE frames SET purged_utc = ? WHERE event_date < ? AND purged_utc IS NULL",
+                    (iso_utc(utcnow()), cutoff.isoformat()),
+                ).rowcount
+        return PurgeResult(cutoff.isoformat(), dirs, files, nbytes, rows, dry_run)
 
     def query(self, sql: str, params: tuple = ()) -> list[tuple]:
         """只读查询（统计、导出用）。"""

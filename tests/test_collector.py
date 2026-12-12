@@ -54,12 +54,12 @@ class WindowsTest(TempDataMixin, unittest.TestCase):
         ws = windows_for(self.cam, DAY, self.settings)
         self.assertEqual([w.event for w in ws], ["sunrise", "sunset"])
         sr, ss = ws
-        self.assertEqual((sr.event_utc - sr.start_utc), timedelta(minutes=60))
-        self.assertEqual((sr.end_utc - sr.event_utc), timedelta(minutes=40))
-        self.assertEqual((ss.event_utc - ss.start_utc), timedelta(minutes=40))
-        self.assertEqual((ss.end_utc - ss.event_utc), timedelta(minutes=60))
+        self.assertEqual((sr.event_utc - sr.start_utc), timedelta(minutes=20))
+        self.assertEqual((sr.end_utc - sr.event_utc), timedelta(minutes=15))
+        self.assertEqual((ss.event_utc - ss.start_utc), timedelta(minutes=20))
+        self.assertEqual((ss.end_utc - ss.event_utc), timedelta(minutes=15))
         self.assertEqual(ss.poll_end_utc - ss.end_utc, timedelta(minutes=15))
-        self.assertIn(sr.expected_frames(2), (50, 51))  # 100 分钟窗口，取决于起点是否落在偶数分钟
+        self.assertIn(sr.expected_frames(2), (17, 18))  # 35 分钟窗口，取决于起点是否落在偶数分钟
         # 富士山麓 12 月日落约 16:32 JST
         self.assertEqual(ss.event_utc.astimezone(JST).strftime("%H"), "16")
 
@@ -128,7 +128,7 @@ class CycleTest(TempDataMixin, unittest.TestCase):
         rows = self.store.query("SELECT event, via, width, height, minutes_from_event FROM frames ORDER BY ts_utc")
         self.assertEqual(len(rows), len(in_window) - 1)
         self.assertTrue(all(r[0] == "sunset" and r[1] == "live" and r[2:4] == (640, 360) for r in rows))
-        self.assertTrue(all(-40.0 <= r[4] <= 60.0 for r in rows))
+        self.assertTrue(all(-20.0 <= r[4] <= 15.0 for r in rows))
         self.assertEqual(self.store.query("SELECT COUNT(*) FROM windows")[0][0], 1)
 
     def test_listing_failure_reported(self):
@@ -248,7 +248,79 @@ class HealthAndStatsTest(TempDataMixin, unittest.TestCase):
     def test_storage_report_projection(self):
         report = storage_report(self.store, self.settings, [self.cam])
         self.assertEqual(report["frames"], 0)
-        self.assertTrue(100 <= report["projection"]["expected_frames_per_day"] <= 102)
+        proj = report["projection"]
+        self.assertTrue(34 <= proj["expected_frames_per_day"] <= 36)
+        self.assertEqual(proj["raw_retention_days"], 30)
+        # 稳态原图 = 每天实得帧 × 30 天 × 每帧占用
+        expected = proj["frames_per_day_at_availability"] * 30 * proj["bytes_per_frame_on_disk"] / 1e9
+        self.assertAlmostEqual(proj["raw_steady_state_gb"], expected, places=2)
+
+
+class RetentionTest(TempDataMixin, unittest.TestCase):
+    def _save(self, stamp):
+        from yuuyake.timeutil import parse_jst_stamp
+
+        day = date(int(stamp[:4]), int(stamp[4:6]), int(stamp[6:8]))
+        w = windows_for(self.cam, day, self.settings)[1]
+        self.store.save_frame(
+            source="jma_volcam", code=self.cam.code, camera_id=self.cam.id, stamp=stamp, ts_utc=parse_jst_stamp(stamp),
+            window=w, sun_elev_deg=0.0, sun_az_deg=240.0, data=make_jpeg(fill=int(stamp[6:8])), width=640, height=360,
+            url="u", via="live",
+        )
+
+    def test_keeps_last_n_dates_and_marks_index(self):
+        for d in ("20261110", "20261112", "20261113", "20261211", "20261212"):
+            self._save(d + "163000")
+        today = date(2026, 12, 12)
+        dry = self.store.purge_raw(30, today, dry_run=True)
+        self.assertEqual(dry.cutoff_date, "2026-11-13")  # 保留 11-13 … 12-12 共 30 天
+        self.assertEqual(dry.dirs, ["jma_volcam/20261110", "jma_volcam/20261112"])
+        self.assertEqual(dry.rows_marked, 2)
+        self.assertTrue((self.data / "raw/jma_volcam/20261110").exists())  # 演练不删
+
+        res = self.store.purge_raw(30, today)
+        self.assertEqual(res.files, 2)
+        self.assertFalse((self.data / "raw/jma_volcam/20261110").exists())
+        self.assertTrue((self.data / "raw/jma_volcam/20261113").exists())
+        rows = self.store.query("SELECT event_date, purged_utc IS NOT NULL FROM frames ORDER BY event_date")
+        self.assertEqual([r[1] for r in rows], [1, 1, 0, 0, 0])  # 索引行保留，只标记
+        again = self.store.purge_raw(30, today)
+        self.assertEqual((again.dirs, again.rows_marked), ([], 0))
+        # 已删除的帧仍算「已知」，补采不会重新下载
+        w = windows_for(self.cam, date(2026, 11, 10), self.settings)[1]
+        self.assertEqual(self.store.known_stamps(self.cam.id, w.start_utc, w.end_utc), {"20261110163000"})
+
+    def test_purge_only_touches_raw(self):
+        (self.data / "derived" / "glowindex").mkdir(parents=True)
+        keep = self.data / "derived" / "glowindex" / "20261101.json"
+        keep.write_text("{}", encoding="utf-8")
+        self._save("20261101163000")
+        self.store.purge_raw(30, date(2026, 12, 12))
+        self.assertTrue(keep.exists())
+
+    def test_migrates_v1_index(self):
+        import sqlite3
+
+        self.store.close()
+        db = self.data / "index" / "frames.sqlite"
+        db.unlink()
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+            "INSERT INTO meta VALUES ('schema_version', '1');"
+            "CREATE TABLE frames (camera_id TEXT NOT NULL, ts_utc TEXT NOT NULL, stamp TEXT NOT NULL, source TEXT NOT NULL,"
+            " code TEXT NOT NULL, event TEXT NOT NULL, event_date TEXT NOT NULL, minutes_from_event REAL NOT NULL,"
+            " sun_elev_deg REAL NOT NULL, sun_az_deg REAL NOT NULL, path TEXT NOT NULL, bytes INTEGER NOT NULL,"
+            " sha256 TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, same_as_prev INTEGER NOT NULL DEFAULT 0,"
+            " url TEXT NOT NULL, fetched_utc TEXT NOT NULL, via TEXT NOT NULL, PRIMARY KEY (camera_id, ts_utc));"
+        )
+        conn.close()
+        self.store = FrameStore(self.data)
+        cols = {r[1] for r in self.store.query("PRAGMA table_info(frames)")}
+        self.assertIn("purged_utc", cols)
+        self.assertEqual(self.store.query("SELECT value FROM meta WHERE key = 'schema_version'")[0][0], "2")
+        self._save("20261212163000")
+        self.assertEqual(self.store.query("SELECT COUNT(*) FROM frames WHERE purged_utc IS NULL")[0][0], 1)
 
 
 class SettingsTest(unittest.TestCase):
@@ -261,7 +333,7 @@ class SettingsTest(unittest.TestCase):
             )
             s = load_settings(cfg, env={"YUUYAKE_DATA_DIR": tmp, "YUUYAKE_HEALTH_PORT": "9999"})
         self.assertEqual(s.poll_interval_s, 30)
-        self.assertEqual((s.sunset.before_min, s.sunset.after_min), (10, 60))
+        self.assertEqual((s.sunset.before_min, s.sunset.after_min), (10, 15))
         self.assertEqual(s.include, ["31401"])
         self.assertEqual(s.health_port, 9999)
         self.assertEqual(str(s.data_dir), tmp)
@@ -269,6 +341,8 @@ class SettingsTest(unittest.TestCase):
     def test_repository_config_loads(self):
         s = load_settings(env={})
         self.assertEqual(s.poll_interval_s, 60)
+        self.assertEqual((s.sunrise.before_min, s.sunrise.after_min, s.sunset.before_min, s.sunset.after_min), (20, 15, 20, 15))
+        self.assertEqual(s.raw_retention_days, 30)
         self.assertTrue(s.catalog_path("jma_volcam").exists())
 
 

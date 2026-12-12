@@ -49,6 +49,7 @@ class Status:
         self.disk_free_gb: float | None = None
         self.paused_reason: str | None = None
         self.next_window_utc: datetime | None = None
+        self.last_purge: dict | None = None
         self.cameras = 0
 
     # ---- 写入 ----
@@ -132,6 +133,7 @@ class Status:
                 "frames_by_day": dict(sorted(self.frames_by_day.items())),
                 "last_frame_by_camera": dict(sorted(self.last_frame.items())),
                 "recent_errors": list(self.errors),
+                "last_purge": self.last_purge,
                 "http": self.http_stats.snapshot() if self.http_stats else None,
                 "data_dir": str(self.settings.data_dir),
                 "settings": {
@@ -139,6 +141,7 @@ class Status:
                     "sunrise_window_min": [-self.settings.sunrise.before_min, self.settings.sunrise.after_min],
                     "sunset_window_min": [-self.settings.sunset.before_min, self.settings.sunset.after_min],
                     "max_rps": self.settings.max_rps,
+                    "raw_retention_days": self.settings.raw_retention_days,
                 },
             }
 

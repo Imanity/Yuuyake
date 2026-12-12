@@ -14,7 +14,8 @@ python -m yuuyake catalog list --facing west      # 朝西（拍晚霞）的相�
 python -m yuuyake windows                         # 今天各相机的采集窗口
 python -m yuuyake collect once                    # 立即跑一轮（窗口外不会下载）
 python -m yuuyake collect backfill --days 1       # 补采今天已结束窗口缺失的帧
-python -m yuuyake collect stats                   # 数据量与一年占用估算
+python -m yuuyake collect stats                   # 数据量与硬盘占用估算
+python -m yuuyake collect prune --dry-run         # 看哪些过期原图会被删除（原图保留 30 天）
 python -m unittest discover -s tests -t tests     # 测试（不访问网络）
 ```
 
