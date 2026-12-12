@@ -59,7 +59,7 @@ labels/...                                            标注（规划中）
 | 列 | 说明 |
 | --- | --- |
 | `camera_id` | `<source>:<code>`，如 `jma_volcam:31401` |
-| `ts_utc` / `stamp` | 拍摄时刻 UTC ISO 8601 / 上游 JST 文件名时间戳 |
+| `ts_utc` / `stamp` | 拍摄时刻 UTC ISO 8601 / 上游 JST 文件名时间戳（名义时刻，画面叠加的实际时刻可能早几秒） |
 | `event` / `event_date` | 所属窗口：`sunrise` 或 `sunset`，JST 日期 |
 | `minutes_from_event` | 相对当地日出 / 日落的分钟数（负为之前） |
 | `sun_elev_deg` / `sun_az_deg` | 相机所在地的几何太阳高度角（不含折射）与方位角 |
