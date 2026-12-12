@@ -59,6 +59,13 @@ install_units() {
   if [ "$changed" = 1 ]; then sudo systemctl daemon-reload; fi
 }
 
+# 先清掉 systemd 的启动计数：失败版本在健康检查等待期间会被反复重启，
+# 触发 StartLimitBurst 后，不清零的话回滚版本也起不来（2026-12-13 回滚演练发现）
+restart_service() {
+  sudo systemctl reset-failed "$SERVICE" 2>/dev/null || true
+  sudo systemctl restart "$SERVICE"
+}
+
 rollback() {
   trap - ERR
   set +e
@@ -70,7 +77,7 @@ rollback() {
   git checkout -q --force --detach "$prev"
   if [ "$switched" = 1 ]; then
     install_units
-    sudo systemctl restart "$SERVICE"
+    restart_service
     if healthy; then echo "已恢复上一版本" >&2; else echo "上一版本也未通过健康检查，请查看 journalctl -u $SERVICE" >&2; fi
   fi
   exit 1
@@ -93,7 +100,7 @@ python3 -m compileall -q src
 switched=1
 install_units
 sudo systemctl enable -q "$SERVICE" "$TIMER"
-sudo systemctl restart "$SERVICE"
+restart_service
 sudo systemctl start "$TIMER"
 if ! healthy; then
   echo "健康检查未通过：$HEALTH" >&2
