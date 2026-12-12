@@ -12,7 +12,7 @@
                                      │
           ┌──────────────┬───────────┼──────────────┐
           ▼              ▼           ▼              ▼
-        viz/         labeling/   glowindex/     forecast/ ◄── Open-Meteo（MSM / ECMWF / GFS / ICON）
+        viz/         labeling/   glowindex/     forecast/ ◄── Open-Meteo（MSM / ECMWF）
       浏览·延时      VLM 弱标签     逐帧 CV 指数    基线 v0 发布·存档·评估
       （规划中）     labels/vlm     （规划中）      derived/forecast
                          │                             │
@@ -38,10 +38,10 @@
 | `yuuyake.collector.stats` | 数据量统计、一年占用估算 | 已实现 |
 | `yuuyake.forecast.models` / `openmeteo` / `geometry` | 模式元数据与选运行规则、Open-Meteo 客户端、日光路径取点 | 已实现 |
 | `yuuyake.forecast.baseline` / `issue` / `evaluate` | 基线指数 v0、一次发布与存档、与标签对齐评估 | 已实现 |
-| `yuuyake.labeling.vlm` | 视觉大模型弱标签（批处理提交、取回、永久存档） | 已实现，待启用 |
+| `yuuyake.labeling.vlm` | 视觉大模型弱标签（经 Claude Code 调用 Haiku 5.5，永久存档） | 已实现 |
 | `yuuyake.viz` / `glowindex` | 后续阶段 | 只有模块说明 |
 
-依赖原则：采集器（`collector`、`sources` 及其用到的公共模块）**只用标准库**，部署无需安装任何包；下游模块可以引入 numpy、Pillow、PyTorch 等，但放在 optional 依赖分组里，不能被采集器导入。预报模块目前也只用标准库；标注模块只在真正调用 API 时导入 `anthropic`（optional 分组 `label`），VM 上装在单独的虚拟环境里。
+依赖原则：采集器（`collector`、`sources` 及其用到的公共模块）**只用标准库**，部署无需安装任何包；下游模块可以引入 numpy、Pillow、PyTorch 等，但放在 optional 依赖分组里，不能被采集器导入。预报和标注模块目前也只用标准库：标注通过子进程调用 VM 上已安装的 Claude Code，不需要 SDK。
 
 ## 数据布局
 
@@ -53,7 +53,6 @@ index/frames.sqlite                                   帧与窗口索引（WAL �
 state/status.json                                     采集器每轮写一次的状态快照
 derived/forecast/<JST 日期>/<发布时刻 UTC>.json.gz   每次预报发布的输入与输出；永久保留
 labels/vlm/<事件 JST 日期>.jsonl                      视觉大模型弱标签；永久保留
-labels/vlm/batches.jsonl                              批处理提交、取回的记录
 ```
 
 按日期分目录，是为了按天整目录清理和迁移；按相机查询走索引，不扫目录。
@@ -143,10 +142,10 @@ labels/vlm/batches.jsonl                              批处理提交、取回�
 1. **选运行**：每个模式按「发布时刻 − 发布延迟，向下取到起报周期」选定一次运行（`forecast/models.py`）。取不到就退回上一个周期，并在存档里记下实际用的是哪一次。
    - 补算历史发布用同一规则，所以只用到了当时真能拿到的数据，回测是诚实的。
    - 01:00 JST 能用上 MSM 12 UTC，13:00 JST 能用上 MSM 00 UTC。
-2. **取点**：沿事件时刻的太阳方位角，在 0、25、50、100、200、300 km 取点，按各模式格距去重（约 3,100 次调用）。
+2. **取点**：沿事件时刻的太阳方位角，在 0、25、50、100、200、300 km 取点，按各模式格距去重（MSM 约 900、ECMWF 约 800，合计约 1,700 次调用）。
 3. **取数**：Open-Meteo Single Runs API，每个请求 100 个坐标，按响应头里的剩余额度节流。
-4. **打分**：在事件时刻对逐时云量做线性插值，用基线 v0 打分；另算多模式平均、模式间离散度和 ≥2 级的模式占比。
-5. **存档**：输入（各模式、各距离的低 / 中 / 高 / 总云量）、各模式分项、集合结果，永久保留。按 3 台相机的实测（2.2 KB）外推，全量每次约 60 KB，一年约 45 MB。
+4. **打分**：在事件时刻对逐时云量做线性插值，用基线 v0 打分；另算两个模式的平均、离散度和 ≥2 级的模式占比（只有两个模式，这个占比只有 0、0.5、1 三档，概率要靠标定层给）。
+5. **存档**：输入（各模式、各距离的低 / 中 / 高 / 总云量）、各模式分项、集合结果，永久保留。按 3 台相机的实测外推，全量每次约 30–40 KB，一年约 25 MB。
 
 ### 基线指数 v0
 
@@ -167,12 +166,20 @@ labels/vlm/batches.jsonl                              批处理提交、取回�
 
 ### 视觉大模型弱标签
 
-`label daily` 由 `yuuyake-label.timer` 在每天 23:40 JST 触发，此时当天的补采已经结束：
+`label run` 由 `yuuyake-label.timer` 在每天 23:40 JST 触发，此时当天的补采已经结束：
 
-1. **取回**：已结束的批次，逐条追加到 `labels/vlm/<日期>.jsonl`。
-2. **提交**：昨天和今天窗口已结束、还没有标签、原图还在的事件。
-   - 每个事件均匀取 6 帧，跳过画面冻结的帧；不足 3 帧的不标；
-   - 用 Message Batches API 一次提交，半价、异步。
+1. **挑事件**：最近 3 天（`lookback_days`）里窗口已结束、还没有标签、原图还在的事件，旧的在前。
+   - 每个事件均匀取 6 帧，跳过画面冻结的帧；不足 3 帧的不标。
+2. **逐个调用**：VM 上已登录的 Claude Code，用的是项目负责人的 Claude Pro 订阅，模型 Haiku 5.5，一次一个事件，不并发。参数要点：
+   - `-p --input-format stream-json`：帧以图像块经 stdin 传入；
+   - `--system-prompt`：换成标注手册；
+   - `--tools ""`、`--strict-mcp-config`、`--setting-sources ""`、`--disable-slash-commands`，工作目录是空的 `state/label-cwd`：不加载任何工具、MCP、设置和 CLAUDE.md；
+   - `--json-schema`：输出在结果的 `structured_output` 里；
+   - `--no-session-persistence`：不留会话记录。
+   - 不能用 `--bare`：它只认 API key，不读订阅登录。
+3. **落盘**：成功的逐行追加到 `labels/vlm/<日期>.jsonl`。失败的不落盘，下一轮再试。
+
+**额度保护**：订阅额度和项目负责人自己的使用共用。每次调用后读回 5 小时和 7 天窗口的占用比例，任一达到 0.8（`max_utilization`）就停下；被限流也停下，剩下的留给下一轮。每轮最多 400 个事件；连续失败 3 次就停止，并以失败退出，Dashboard 上能看到。
 
 每个请求包含：
 - 相机名称、坐标、朝向（含核实可信度）、事件时刻和太阳方位；
@@ -184,11 +191,11 @@ labels/vlm/batches.jsonl                              批处理提交、取回�
 - `grade` 0–4 和 `per_frame_grade`、`peak_frame`；
 - `colored_cloud_share`、`cloud_types`、`sun_side_visible`、`terrain_alpenglow`（山体染红不计入等级）、`confidence`、`notes`。
 
-每条标签记录模型、思考深度、提示词版本、批次号、所用帧和 token 用量。换模型或改提示词后新旧标签并存，评估时可以按模型筛选。
+每条标签记录模型（配置的和实际用的）、思考深度、提示词版本、所用帧、token 用量和按标价折算的等值金额（订阅不另外计费）。换模型或改提示词后新旧标签并存，评估时可以按模型筛选。
 
-**启用条件**：单元带 `ConditionPathExists`，只有部署方在 `~/.config/yuuyake/label.env` 放了凭据、并建好 `~/apps/yuuyake/venv-label` 之后才会运行，否则定时任务每次都跳过、不产生费用。
+**凭据**：只用 Claude Code 自己的登录状态，本项目不读取、不复制。单元用 `ProtectSystem=full`，而不是其他单元的 `strict`：Claude Code 要刷新登录凭据、改写 `~/.claude.json`，家目录必须可写。
 
-**时限**：原图 30 天后删除，所以标注必须每天跟上。批处理结果在 Anthropic 那边保留 29 天，取回失败可以重试。
+**时限**：原图 30 天后删除，所以标注必须每天跟上；每轮回看 3 天，停了几天也能补上。停得更久时，要在 30 天内用 `label run --date ...` 手动补。
 
 ## 部署拓扑
 
@@ -197,7 +204,7 @@ GCP VM（e2-small，Ubuntu）
   yuuyake-collector.service   常驻采集，以部署用户运行，127.0.0.1:8790
   yuuyake-backfill.timer      每天 22:30 JST → yuuyake-backfill.service（oneshot）
   yuuyake-forecast.timer      每天 01:00、13:00 JST → yuuyake-forecast.service（oneshot，调用 Open-Meteo）
-  yuuyake-label.timer         每天 23:40 JST → yuuyake-label.service（oneshot，凭据和虚拟环境就位才运行）
+  yuuyake-label.timer         每天 23:40 JST → yuuyake-label.service（oneshot，调用 Claude Code，用订阅额度）
   ~/apps/yuuyake/app          运行检出（detached HEAD）
   ~/apps/yuuyake/bin/deploy.sh 部署脚本（取版本→测试→同步单元→重启→健康检查，失败回滚）
   ~/.local/share/yuuyake      数据
@@ -225,6 +232,7 @@ GCP VM（e2-small，Ubuntu）
 | 2026-12-13 | 原图保留 30 天，索引、派生结果、标注永久保留 | 原图占硬盘的大头；打分结果和元数据很小，永久保留不成问题。系统盘不用扩容 |
 | 2026-12-13 | 预报存档 = 按固定规则发布基线预报并存下输入输出；数据源用 Open-Meteo Single Runs API | 分层云量的历史运行可事后按起报时刻取回（2026-04 起），不必抢着存原始格点；固定的选运行规则让实时和补算一致，回测诚实。京大 MSM 存档面向教育研究机构，个人项目不用 |
 | 2026-12-13 | 先做经验公式基线 v0，再做物理光线追踪 | 先让「发布 → 存档 → 标签 → 评估」整条链路跑起来，有了对照和标签再决定物理核心的投入；瓶颈在云预报和标签，不在光学公式 |
-| 2026-12-13 | 视觉大模型弱标签用批处理、按事件 6 帧、JSON Schema 约束输出 | 半价；事件是评估单元；结构化输出免去解析失败；记录模型和提示词版本，便于并存比较 |
-| 2026-12-13 | 标注定时任务以凭据文件存在为启用条件 | 是否花钱、用哪个模型由部署方决定；代码先部署，不会意外产生费用 |
+| 2026-12-13 | 预报只用 MSM 和 ECMWF（最初四个模式，当天去掉 GFS、ICON） | 项目负责人决定；这两个在日本的分辨率最高，调用量减半（约 1,700 次 / 次发布），补算余量更大 |
+| 2026-12-13 | 视觉大模型弱标签：按事件 6 帧、JSON Schema 约束输出，模型 Haiku 5.5 | 事件是评估单元；结构化输出免去解析失败；记录模型和提示词版本，便于并存比较；模型由项目负责人选定 |
+| 2026-12-13 | 标注经 VM 上的 Claude Code 用订阅额度调用，不用 API key 和批处理（最初按 Message Batches API 写，当天改） | 项目负责人决定用已有的 Claude Pro 订阅，不另外付费；占用比例超过 0.8 就停，给项目负责人自己的使用留余量；只调用子进程，不需要 SDK |
 | 2026-12-13 | 索引暂时永久保留，不精简列，也不随原图删除 | 打分阶段还没做，30 天后索引是那些日子唯一的记录（缺测、冻结）；每年 0.6 GB 可以接受。打分结果能自带这些信息后再改为随原图删除 |

@@ -1,11 +1,22 @@
 # 视觉大模型弱标签（python -m yuuyake label ...）。说明见 docs/DESIGN.md「标注」。
-# 只有部署方在 ~/.config/yuuyake/label.env 里放了凭据、并装好 SDK 之后，定时任务才会真正调用 API。
+# 通过 VM 上已登录的 Claude Code（claude -p）调用，用的是项目负责人的 Claude 订阅额度，不用 API key。
 [vlm]
-# claude-opus-5-5 | claude-sonnet-5-5 | claude-haiku-5-5；也可以用环境变量 YUUYAKE_LABEL_MODEL 覆盖。
-model = "claude-opus-5-5"
-# 思考深度：low | medium | high。越高越贵，先用试跑比较一致性再定。
+# 2026-12-13 定为 Haiku 5.5；也可以用环境变量 YUUYAKE_LABEL_MODEL 临时覆盖。
+model = "claude-haiku-5-5"
+# 思考深度：low | medium | high。
 effort = "medium"
 # 每个事件均匀取几帧（跳过画面冻结的帧）；少于 min_frames 的事件不标。
 frames_per_event = 6
 min_frames = 3
-max_tokens = 8000
+# Claude Code 可执行文件；systemd 单元已把 ~/.local/bin 加进 PATH。也可用 YUUYAKE_CLAUDE_BIN 覆盖。
+claude_bin = "claude"
+# 单次调用超时（秒）。
+timeout_s = 300
+# 每轮回看最近几天（含今天），补上之前没标完的事件。原图只留 30 天。
+lookback_days = 3
+# 每轮最多标几个事件（每天约 182 个；首轮要补前几天时会多一些）。
+max_events = 400
+# 订阅 5 小时或 7 天窗口的占用比例达到这个值就停下，给项目负责人自己的使用留余量。
+max_utilization = 0.8
+# 连续失败几次就停止本轮（单元以失败退出，Dashboard 上可见）。
+max_consecutive_failures = 3

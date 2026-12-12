@@ -17,6 +17,8 @@ class DeployFilesTest(unittest.TestCase):
                 if unit.suffix == ".service":
                     self.assertIn("User=@USER@", text)
                     self.assertIn("ReadWritePaths=@HOME@/.local/share/yuuyake", text)
+                    self.assertRegex(text, r"(?m)^ProtectSystem=(strict|full)$")
+                    self.assertNotIn("label.env", text)
 
     def test_health_port_consistent(self):
         project = json.loads((DEPLOY / "remote-dashboard" / "project.json").read_text(encoding="utf-8"))

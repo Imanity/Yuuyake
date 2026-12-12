@@ -16,33 +16,48 @@ from yuuyake.timeutil import parse_jst_stamp
 UTC = timezone.utc
 
 
-class FakeBatches:
-    def __init__(self, reply):
-        self.reply = reply
-        self.created = []
-        self.status = "in_progress"
+def stream(label=None, *, utilization=0.1, status="allowed", result=None):
+    """模拟 claude -p --output-format stream-json 的输出。"""
+    lines = [
+        {"type": "system", "subtype": "init", "model": "claude-haiku-5-5", "tools": ["StructuredOutput"]},
+        {"type": "assistant", "message": {"content": []}},
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": status,
+                "rateLimitType": "five_hour",
+                "unifiedWindows": {"five_hour": {"utilization": utilization}, "seven_day": {"utilization": utilization / 2}},
+            },
+        },
+    ]
+    if result is None:
+        result = {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": json.dumps(label),
+            "structured_output": label,
+            "total_cost_usd": 0.0012,
+            "usage": {"input_tokens": 2500, "output_tokens": 400, "cache_read_input_tokens": 0},
+            "modelUsage": {"claude-haiku-5-5": {}},
+        }
+    lines.append(result)
+    return "\n".join(json.dumps(x) for x in lines) + "\n"
 
-    def create(self, requests):
-        self.created.append(requests)
-        return SimpleNamespace(id=f"msgbatch_{len(self.created)}", processing_status="in_progress")
 
-    def retrieve(self, batch_id):
-        return SimpleNamespace(id=batch_id, processing_status=self.status)
+class FakeRun:
+    """替代 subprocess.run：记录参数，按顺序返回预设的输出。"""
 
-    def results(self, batch_id):
-        reqs = self.created[int(batch_id.split("_")[1]) - 1]
-        for r in reqs:
-            text = self.reply(r) if callable(self.reply) else self.reply
-            msg = SimpleNamespace(
-                content=[SimpleNamespace(type="thinking", thinking=""), SimpleNamespace(type="text", text=text)],
-                stop_reason="end_turn",
-                usage=SimpleNamespace(input_tokens=2500, output_tokens=600, cache_read_input_tokens=0),
-            )
-            yield SimpleNamespace(custom_id=r["custom_id"], result=SimpleNamespace(type="succeeded", message=msg))
+    def __init__(self, *outputs):
+        self.outputs = list(outputs)
+        self.calls = []
 
-
-def fake_client(reply):
-    return SimpleNamespace(messages=SimpleNamespace(batches=FakeBatches(reply)))
+    def __call__(self, argv, **kw):
+        self.calls.append((argv, kw))
+        out = self.outputs.pop(0) if len(self.outputs) > 1 else self.outputs[0]
+        if isinstance(out, BaseException):
+            raise out
+        return SimpleNamespace(stdout=out, stderr="", returncode=0)
 
 
 LABEL = {
@@ -71,7 +86,7 @@ class LabelingTest(unittest.TestCase):
         self.day = date(2026, 12, 12)
         self.window = windows_for(self.cam, self.day, self.settings)[1]  # 日落
         self.store.record_window(self.window, self.window.expected_frames(2))
-        self.cfg = vlm.LabelConfig(model="claude-opus-5-5")
+        self.cfg = vlm.LabelConfig()
         self.after = self.window.end_utc + timedelta(minutes=30)
 
     def tearDown(self):
@@ -117,70 +132,113 @@ class LabelingTest(unittest.TestCase):
         cands, skipped = vlm.candidate_events(self.store, [self.cam], "2026-12-12", self.cfg, self.after)
         self.assertEqual((cands, skipped["too_few_frames"]), ([], 1))
 
-    def test_request_shape(self):
+    def _runner(self, *outputs):
+        fake = FakeRun(*outputs)
+        return vlm.ClaudeCode(self.cfg, self.data / "state" / "label-cwd", run=fake), fake
+
+    def test_claude_invocation(self):
         self._frames(8)
-        ev = vlm.candidate_events(self.store, [self.cam], "2026-12-12", self.cfg, self.after)[0][0]
-        req = vlm.build_request(ev, self.data, self.cfg)
-        self.assertEqual(req["custom_id"], "jma_volcam_31401-20261212-sunset")
-        p = req["params"]
-        self.assertEqual(p["model"], "claude-opus-5-5")
-        self.assertEqual(p["output_config"]["format"]["schema"], vlm.LABEL_SCHEMA)
-        images = [b for b in p["messages"][0]["content"] if b["type"] == "image"]
+        runner, fake = self._runner(stream(LABEL))
+        labels = vlm.LabelStore(self.data)
+        out = vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after)
+        self.assertEqual((out["labeled"], out["failed"], out["stopped"]), (1, 0, None))
+        argv, kw = fake.calls[0]
+        self.assertEqual(argv[:2], ["claude", "-p"])
+        for flag in ("--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-haiku-5-5")
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+        self.assertEqual(json.loads(argv[argv.index("--json-schema") + 1]), vlm.LABEL_SCHEMA)
+        self.assertEqual(argv[argv.index("--system-prompt") + 1], vlm.SYSTEM_PROMPT)
+        self.assertEqual(kw["cwd"], self.data / "state" / "label-cwd")
+        self.assertEqual(kw["env"]["DISABLE_AUTOUPDATER"], "1")
+        msg = json.loads(kw["input"])
+        self.assertEqual(msg["type"], "user")
+        content = msg["message"]["content"]
+        images = [b for b in content if b["type"] == "image"]
         self.assertEqual(len(images), 6)
         self.assertEqual(base64.standard_b64decode(images[0]["source"]["data"])[:2], b"\xff\xd8")
-        self.assertIn("sunset", p["messages"][0]["content"][0]["text"])
-        self.assertNotIn("thinking", p)  # Opus 5.5 不接受关闭思考，用 effort 控制
+        self.assertIn("sunset", content[0]["text"])
 
-    def test_submit_collect_roundtrip_and_no_resubmit(self):
-        self._frames(10)
-        labels = vlm.LabelStore(self.data)
-        client = fake_client(json.dumps(LABEL))
-        s = vlm.submit(client, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after)
-        self.assertEqual((s["events"], s["batch_id"]), (1, "msgbatch_1"))
-        again = vlm.submit(client, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after)
-        self.assertEqual(again["events"], 0)  # 批次未完成时不重复提交
-
-        self.assertEqual(vlm.collect(client, labels)["still_running"], 1)
-        client.messages.batches.status = "ended"
-        out = vlm.collect(client, labels, now=self.after)
-        self.assertEqual((out["labels"], out["errors"]), (1, 0))
-        rec = json.loads((self.data / "labels" / "vlm" / "20261212.jsonl").read_text(encoding="utf-8"))
+        rec = labels.records("2026-12-12")[0]
         self.assertEqual(rec["label"]["grade"], 3)
-        self.assertEqual(rec["prompt_version"], vlm.PROMPT_VERSION)
-        self.assertEqual(len(rec["frames"]), 6)
-        self.assertEqual(vlm.collect(client, labels)["batches"], 0)  # 已取回的批次不再处理
-        third = vlm.submit(client, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after)
-        self.assertEqual(third["events"], 0)  # 已有标签
-        other = vlm.submit(
-            client,
-            self.store,
-            labels,
-            [self.cam],
-            ["2026-12-12"],
-            vlm.LabelConfig(model="claude-haiku-5-5"),
-            now=self.after,
-            dry_run=True,
-        )
-        self.assertEqual(other["events"], 1)  # 换模型可以并存
-
-    def test_bad_json_is_recorded_as_error(self):
-        self._frames(6)
-        labels = vlm.LabelStore(self.data)
-        client = fake_client("not json")
-        vlm.submit(client, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after)
-        client.messages.batches.status = "ended"
-        self.assertEqual(vlm.collect(client, labels)["errors"], 1)
         self.assertEqual(
-            vlm.submit(client, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after, dry_run=True)["events"],
-            1,
+            (rec["backend"], rec["model_used"], rec["prompt_version"]), ("claude-code", "claude-haiku-5-5", vlm.PROMPT_VERSION)
+        )
+        self.assertEqual(len(rec["frames"]), 6)
+        self.assertNotIn("warning", rec)
+        again = vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after)
+        self.assertEqual((again["todo"], len(fake.calls)), (0, 1))  # 已有标签不再调用
+        other = vlm.LabelConfig(model="claude-sonnet-5-5")
+        self.assertEqual(
+            vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], other, now=self.after, dry_run=True)["todo"], 1
         )
 
-    def test_estimate_and_config(self):
-        est = vlm.estimate(182, vlm.LabelConfig(model="claude-haiku-5-5"))
-        self.assertLess(est["usd_batch"], 0.2)
+    def test_parse_errors_and_limits(self):
+        with self.assertRaises(vlm.UsageLimited):
+            vlm.parse_stream(stream(LABEL, status="rejected"))
+        limited = {"type": "result", "subtype": "success", "is_error": True, "result": "Claude AI usage limit reached|1797124200"}
+        with self.assertRaises(vlm.UsageLimited):
+            vlm.parse_stream(stream(result=limited))
+        broken = {"type": "result", "subtype": "error_max_turns", "is_error": True, "result": None}
+        with self.assertRaises(vlm.LabelError):
+            vlm.parse_stream(stream(result=broken))
+        with self.assertRaises(vlm.LabelError):
+            vlm.parse_stream("not json\n", 1, "boom")
+        reply = vlm.parse_stream(stream(LABEL, utilization=0.5))
+        self.assertEqual(reply.utilization, {"five_hour": 0.5, "seven_day": 0.25})
+        self.assertEqual(reply.usage["input_tokens"], 2500)
+
+    def test_stops_on_high_utilization(self):
+        self._frames(6)
+        other = windows_for(self.cam, self.day, self.settings)[0]  # 日出
+        self.store.record_window(other, other.expected_frames(2))
+        for minute in other.frame_minutes(2)[:6]:
+            stamp = minute + "01"
+            self.store.save_frame(
+                source="jma_volcam",
+                code=self.cam.code,
+                camera_id=self.cam.id,
+                stamp=stamp,
+                ts_utc=parse_jst_stamp(stamp),
+                window=other,
+                sun_elev_deg=1.0,
+                sun_az_deg=120.0,
+                data=make_jpeg(fill=int(minute[-2:]) + 1),
+                width=640,
+                height=360,
+                url="u",
+                via="live",
+            )
+        runner, fake = self._runner(stream(LABEL, utilization=0.85))
+        out = vlm.run_labels(runner, self.store, vlm.LabelStore(self.data), [self.cam], ["2026-12-12"], self.cfg, now=self.after)
+        self.assertEqual((out["todo"], out["labeled"], len(fake.calls)), (2, 1, 1))
+        self.assertIn("utilization", out["stopped"])
+
+    def test_failures_are_retried_later_and_stop_the_run(self):
+        self._frames(6)
+        runner, fake = self._runner(stream(result={"type": "result", "subtype": "error_during_execution", "is_error": True}))
+        cfg = vlm.LabelConfig(max_consecutive_failures=1)
+        labels = vlm.LabelStore(self.data)
+        with self.assertLogs("yuuyake.labeling.vlm", "WARNING"):
+            out = vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], cfg, now=self.after)
+        self.assertEqual((out["failed"], out["labeled"]), (1, 0))
+        self.assertIn("consecutive failures", out["stopped"])
+        self.assertEqual(labels.records("2026-12-12"), [])  # 失败不落盘，下一轮重试
+        runner2, _ = self._runner(FileNotFoundError("claude"))
+        with self.assertLogs("yuuyake.labeling.vlm", "WARNING"):
+            out = vlm.run_labels(runner2, self.store, labels, [self.cam], ["2026-12-12"], cfg, now=self.after)
+        self.assertEqual(out["failed"], 1)
+
+    def test_recent_days_and_config(self):
+        from datetime import datetime
+
+        now = datetime(2026, 12, 12, 15, 30, tzinfo=UTC)  # 12/13 00:30 JST
+        self.assertEqual(vlm.recent_days(now, 3), ["2026-12-11", "2026-12-12", "2026-12-13"])
+        cfg = vlm.load_label_config(ROOT / "config" / "labeling.toml", env={})
+        self.assertEqual((cfg.model, cfg.frames_per_event, cfg.lookback_days), ("claude-haiku-5-5", 6, 3))
         cfg = vlm.load_label_config(ROOT / "config" / "labeling.toml", env={"YUUYAKE_LABEL_MODEL": "claude-sonnet-5-5"})
         self.assertEqual(cfg.model, "claude-sonnet-5-5")
-        self.assertEqual(cfg.frames_per_event, 6)
 
 
 if __name__ == "__main__":

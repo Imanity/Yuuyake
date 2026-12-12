@@ -30,13 +30,17 @@ from yuuyake.timeutil import JST, iso_utc, jst_date, utcnow
 log = logging.getLogger(__name__)
 
 SCHEMA = 1
-ATTRIBUTION = "Weather data by Open-Meteo.com (CC BY 4.0); JMA MSM, ECMWF IFS, NCEP GFS, DWD ICON"
+ATTRIBUTION = "Weather data by Open-Meteo.com (CC BY 4.0)"
 VAR_KEYS = {"cloud_cover_low": "low", "cloud_cover_mid": "mid", "cloud_cover_high": "high", "cloud_cover": "total"}
+
+
+def attribution(models) -> str:
+    return f"{ATTRIBUTION}; " + ", ".join(MODELS[m].source for m in models)
 
 
 @dataclass(frozen=True)
 class ForecastConfig:
-    models: tuple[str, ...] = ("jma_msm", "ecmwf_ifs", "gfs_seamless", "icon_seamless")
+    models: tuple[str, ...] = ("jma_msm", "ecmwf_ifs")
     distances_km: tuple[float, ...] = (0, 25, 50, 100, 200, 300)
     horizon_h: float = 24.0
     chunk: int = 100
@@ -181,7 +185,7 @@ def issue_forecast(
         "created_utc": iso_utc(now),
         "distances_km": list(cfg.distances_km),
         "models": models_meta,
-        "attribution": ATTRIBUTION,
+        "attribution": attribution(cfg.models),
         "events": events,
     }
 

@@ -18,19 +18,17 @@ class ModelSpec:
     lag_h: float  # 起报到可取的保守延迟
     grid_deg: float  # 去重用的格距（约等于模式分辨率）
     max_lead_h: int  # 预报时效上限（取各起报时次中较短的）
+    source: str  # 署名里的模式名
     note: str = ""
 
 
 MODELS: dict[str, ModelSpec] = {
     # 实测起报 15 UTC → 18:30 可取
-    "jma_msm": ModelSpec("jma_msm", 3, 4.0, 0.05, 39, "气象厅 MSM 5 km，云量为模式原生的上 / 中 / 下层"),
+    "jma_msm": ModelSpec("jma_msm", 3, 4.0, 0.05, 39, "JMA MSM", "气象厅 MSM 5 km，云量为模式原生的上 / 中 / 下层"),
     # 实测起报 12 UTC → 18:28 可取
-    "ecmwf_ifs": ModelSpec("ecmwf_ifs", 6, 7.0, 0.1, 90, "ECMWF IFS HRES 9 km"),
-    # 实测起报 06 UTC → 11:28 可取（ncep_gfs013）
-    "gfs_seamless": ModelSpec("gfs_seamless", 6, 6.0, 0.15, 120, "NCEP GFS 0.11–0.25°"),
-    # 元数据接口未找到，按 DWD 惯例约 4 小时，取 5 小时
-    "icon_seamless": ModelSpec("icon_seamless", 6, 5.0, 0.15, 120, "DWD ICON 全球 13 km"),
+    "ecmwf_ifs": ModelSpec("ecmwf_ifs", 6, 7.0, 0.1, 90, "ECMWF IFS", "ECMWF IFS HRES 9 km"),
 }
+# GFS、ICON 在日本的分辨率较粗，2026-12-13 决定不用；需要时在这里补上元数据再写进 config/forecast.toml。
 
 
 def run_for(spec: ModelSpec, issue_utc: datetime, back: int = 0) -> datetime:

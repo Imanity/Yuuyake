@@ -13,9 +13,7 @@
 | `yuuyake-collector.service` | 常驻采集，健康检查 `http://127.0.0.1:8790/health` |
 | `yuuyake-backfill.timer` / `.service` | 每天 22:30 JST 补采最近 2 天 |
 | `yuuyake-forecast.timer` / `.service` | 每天 01:00、13:00 JST 发布基线预报，存到 `derived/forecast/` |
-| `yuuyake-label.timer` / `.service` | 每天 23:40 JST 视觉大模型弱标签；需要 `~/.config/yuuyake/label.env` 和 `~/apps/yuuyake/venv-label`，否则跳过 |
-| `~/.config/yuuyake/label.env` | 标注用的 Anthropic 凭据（0600，部署方自己放，不进仓库） |
-| `~/apps/yuuyake/venv-label` | 标注用的虚拟环境（装 `anthropic` SDK） |
+| `yuuyake-label.timer` / `.service` | 每天 23:40 JST 视觉大模型弱标签，调用 `~/.local/bin/claude`（部署用户已登录的 Claude Code，用订阅额度） |
 
 VM：`ssh gcp`，Ubuntu 26.10，2 vCPU / 2 GB 内存，系统盘 19 GB（2026-12-13 剩约 11 GB），时区 UTC，Python 3.14。
 
@@ -90,40 +88,28 @@ python3 -m yuuyake forecast evaluate --lead day-ahead        # 有标签后：�
 journalctl -u yuuyake-forecast -n 30 --no-pager
 ```
 
-- Open-Meteo 免费层每天 10,000 次调用（按 IP 计）。一次发布约 3,100 次，每天两次约 6,200 次，所以**补算每天最多补 1 次发布**。超额会返回 429，脚本会等到窗口重置再试。
+- Open-Meteo 免费层每天 10,000 次调用（按 IP 计）。一次发布约 1,700 次（MSM 约 900、ECMWF 约 800），每天两次约 3,400 次，所以**补算每天最多补 3 次发布**。超额会返回 429，脚本会等到窗口重置再试。
 - 免费层只限非商业用途。如果以后对外提供带订阅或广告的服务，要先换付费套餐或自建 Open-Meteo。对外展示要注明「Weather data by Open-Meteo.com」。
-- 某个模式最新一次运行取不到时，自动退回上一个周期；`forecast show` 和存档里的 `models` 一栏写着实际用的是哪一次运行。四个模式都失败时单元退出码为 1，Dashboard 上会显示失败。
+- 某个模式最新一次运行取不到时，自动退回上一个周期；`forecast show` 和存档里的 `models` 一栏写着实际用的是哪一次运行。两个模式都失败时单元退出码为 1，Dashboard 上会显示失败。
 
 ## 标注
 
-### 启用（一次性，部署方操作）
-
-标注会调用 Anthropic API 并产生费用（估算见 [forecast-data-sources.md](research/forecast-data-sources.md#视觉大模型标注的费用2026-12-13)）。凭据只由部署方自己放到 VM 上，不经过仓库：
-
-```sh
-sudo apt-get install -y python3-venv            # Ubuntu 默认没有 venv 模块时
-python3 -m venv ~/apps/yuuyake/venv-label
-~/apps/yuuyake/venv-label/bin/pip install anthropic
-install -m 0600 /dev/null ~/.config/yuuyake/label.env
-nano ~/.config/yuuyake/label.env                # 写一行 ANTHROPIC_API_KEY=...
-```
-
-模型和思考深度在 `config/labeling.toml`，也可以在 `label.env` 里加 `YUUYAKE_LABEL_MODEL=claude-haiku-5-5` 临时覆盖。
-
-### 日常
+标注用 VM 上部署用户已登录的 Claude Code（`~/.local/bin/claude`，Claude Pro 订阅），不需要 API key，也不需要另装 SDK。模型和各项上限在 `config/labeling.toml`。
 
 ```sh
 cd ~/apps/yuuyake/app
-export YUUYAKE_DATA_DIR=~/.local/share/yuuyake PYTHONPATH=src
-python3 -m yuuyake label estimate                            # 昨天和今天待标的事件数和估算费用（不调用 API）
-set -a; . ~/.config/yuuyake/label.env; set +a
-~/apps/yuuyake/venv-label/bin/python -m yuuyake label submit --date 2026-12-12 --limit 20   # 试跑
-~/apps/yuuyake/venv-label/bin/python -m yuuyake label collect                              # 取回
+export YUUYAKE_DATA_DIR=~/.local/share/yuuyake PYTHONPATH=src PATH=~/.local/bin:$PATH
+python3 -m yuuyake label run --dry-run                       # 最近 3 天待标的事件数（不调用 Claude）
+python3 -m yuuyake label run --date 2026-12-12 --limit 5     # 手动试跑几个
+python3 -m yuuyake label show --date 2026-12-12              # 某天的等级分布和最亮的事件
+~/.local/bin/claude auth status                              # 登录状态和到期时间
 journalctl -u yuuyake-label -n 30 --no-pager
 ```
 
-- 定时任务每天只看昨天和今天的事件。停用一段时间后，要在 30 天保留期内用 `label submit --date ...` 手动补交，过期的原图已经删除，标不了。
-- 标签在 `labels/vlm/<日期>.jsonl`，每行一个事件；批次记录在 `labels/vlm/batches.jsonl`。
+- 订阅额度和你自己用 Claude 共用。5 小时或 7 天窗口的占用达到 0.8 时，本轮自动停下，剩下的事件下一轮再标。想多留余量就调低 `max_utilization`。
+- 每轮回看最近 3 天。停得更久时，要在原图删除（30 天）前用 `label run --date ...` 手动补。
+- 标签在 `labels/vlm/<日期>.jsonl`，每行一个事件；失败的事件不落盘，下一轮自动重试。
+- Claude Code 的登录有到期时间（`claude auth status` 里的 `loginExpiresAt`）。过期后单元会连续失败，在 Dashboard 上显示；在 VM 上重新 `claude auth login` 即可。
 
 ## 手动补采
 
@@ -204,8 +190,8 @@ YUUYAKE_DATA_DIR=~/.local/share/yuuyake PYTHONPATH=src python3 -m yuuyake collec
 | Dashboard 健康检查红，提示「磁盘剩余…暂停写入」 | 采集已暂停（不会写满系统盘）。先看保留策略有没有在执行（`/status` 的 `last_purge`、日志里的 `retention`），再看是不是同机其他服务占满了盘；腾出空间后服务会在下一轮自动恢复 |
 | `yuuyake-forecast` 失败，日志里有 `HTTP 429` | 当天 Open-Meteo 额度用完（多半是手动补算太多），等到 UTC 零点后重试 |
 | `yuuyake-forecast` 日志里有 `unavailable` | 某个模式的最新运行还没进 Single Runs 存档，已自动退回上一次；持续出现说明该模式断更，看 Open-Meteo 的 Model Updates 页 |
-| `yuuyake-label` 一直显示「条件未满足」 | 凭据文件或虚拟环境还没建，见上文「启用」 |
-| `label collect` 有 `errors` | 看对应 jsonl 行的 `error`：`errored` / `expired` 可以重新提交；`invalid JSON` 多半是 `max_tokens` 不够 |
+| `yuuyake-label` 失败，日志里有 `consecutive failures` | 先看 `claude auth status` 是否还登录着；`claude CLI not found` 说明 `~/.local/bin/claude` 不在了；其他错误看日志里每个事件的报错 |
+| `yuuyake-label` 日志里有 `usage limit` 或 `utilization` | 订阅额度用得多，本轮提前停了，属正常；下一轮会接着标 |
 | 日志出现 `retention failed` | 删除过期原图失败（权限或文件系统问题），采集不受影响；手动跑 `collect prune` 看具体报错 |
 | 提示「上游连续 5 轮全部失败」 | `curl -sI https://www.data.jma.go.jp/vois/data/obs/volcam/volcam.php`；气象厅维护或改版时，看日志里的 `listing:` 错误 |
 | 日志出现 `image dir changed` | 气象厅换了某台相机的图像目录：重建目录并提交 |

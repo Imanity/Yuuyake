@@ -1,11 +1,17 @@
 """视觉大模型弱标签：每个「相机 × 日期 × 日出/日落」事件取几帧，让 Claude 按标注手册打 0–4 级。
 
-流程（Message Batches API，半价、异步，通常 1 小时内完成，最长 24 小时）：
-1. ``submit``：挑出窗口已结束、还没有标签、原图还在（未过 30 天保留期）的事件，建一个批次；
-2. ``collect``：批次结束后取回结果，逐行追加到 ``labels/vlm/<YYYYMMDD>.jsonl``（永久保留）。
+调用方式：VM 上已登录的 Claude Code（``claude -p``，用项目负责人的 Claude 订阅），不用 API key，
+本模块也不读取它的凭据。每个事件一次调用：
 
-每条标签都记录模型、提示词版本、所用帧和用量，换模型或改提示词后可以并存比较。
-``anthropic`` SDK 只在真正调用 API 时导入（可选依赖 ``label``），测试和采集器都不需要它。
+- 系统提示词换成本模块的标注手册，不加载任何工具、MCP、设置文件和 CLAUDE.md；
+- 帧以图像块经 stdin（stream-json）传入；
+- ``--json-schema`` 约束输出，结果在 ``structured_output``。
+
+订阅额度和项目负责人自己的使用共用：每次调用后读回 5 小时和 7 天窗口的占用比例，超过
+``max_utilization`` 就停下，剩下的留给下一轮。原图 30 天后删除，所以每轮回看最近几天，补上漏标的。
+
+标签逐行追加到 ``labels/vlm/<YYYYMMDD>.jsonl``（永久保留），记录模型、提示词版本、所用帧和用量，
+换模型或改提示词后新旧标签可以并存比较。
 """
 
 from __future__ import annotations
@@ -15,8 +21,9 @@ import json
 import logging
 import os
 import re
+import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -28,14 +35,6 @@ from yuuyake.timeutil import JST, iso_utc, parse_iso_utc, utcnow
 log = logging.getLogger(__name__)
 
 PROMPT_VERSION = "glow-rubric-v1"
-IMAGE_TOKENS_PER_FRAME = 640 * 360 // 750  # Claude 图像 token ≈ 宽×高/750
-
-# 2026-11 的公开价格（美元 / 百万 token），批处理再打 5 折；以官方价格页为准
-PRICES = {
-    "claude-opus-5-5": (4.00, 20.00),
-    "claude-sonnet-5-5": (2.00, 10.00),
-    "claude-haiku-5-5": (0.10, 0.50),
-}
 
 ISSUES = [
     "night_or_infrared",
@@ -124,11 +123,16 @@ Other fields:
 
 @dataclass(frozen=True)
 class LabelConfig:
-    model: str = "claude-opus-5-5"
+    model: str = "claude-haiku-5-5"
     effort: str = "medium"
     frames_per_event: int = 6
     min_frames: int = 3
-    max_tokens: int = 8000
+    claude_bin: str = "claude"
+    timeout_s: int = 300
+    lookback_days: int = 3
+    max_events: int = 400
+    max_utilization: float = 0.8
+    max_consecutive_failures: int = 3
 
 
 def load_label_config(path: Path | None = None, env: dict | None = None) -> LabelConfig:
@@ -141,7 +145,12 @@ def load_label_config(path: Path | None = None, env: dict | None = None) -> Labe
         effort=doc.get("effort", base.effort),
         frames_per_event=int(doc.get("frames_per_event", base.frames_per_event)),
         min_frames=int(doc.get("min_frames", base.min_frames)),
-        max_tokens=int(doc.get("max_tokens", base.max_tokens)),
+        claude_bin=env.get("YUUYAKE_CLAUDE_BIN") or doc.get("claude_bin", base.claude_bin),
+        timeout_s=int(doc.get("timeout_s", base.timeout_s)),
+        lookback_days=int(doc.get("lookback_days", base.lookback_days)),
+        max_events=int(doc.get("max_events", base.max_events)),
+        max_utilization=float(doc.get("max_utilization", base.max_utilization)),
+        max_consecutive_failures=int(doc.get("max_consecutive_failures", base.max_consecutive_failures)),
     )
 
 
@@ -216,8 +225,8 @@ def candidate_events(
     return out, skipped
 
 
-def build_request(ev: EventFrames, data_dir: Path, cfg: LabelConfig) -> dict:
-    """一个批处理请求（普通 dict，与 SDK 的 Request / MessageCreateParamsNonStreaming 结构一致）。"""
+def event_content(ev: EventFrames, data_dir: Path) -> list[dict]:
+    """一个事件的用户消息：相机与事件说明、逐帧时刻和太阳高度、图像（base64 JPEG）。"""
     cam = ev.camera
     sun_az = ev.frames[len(ev.frames) // 2]["sun_az_deg"]
     bearing = f"{cam.bearing_deg:.0f}°" if cam.bearing_deg is not None and cam.facing_geo else "unknown"
@@ -252,80 +261,184 @@ def build_request(ev: EventFrames, data_dir: Path, cfg: LabelConfig) -> dict:
             }
         )
     content.append({"type": "text", "text": "Label this event according to the rubric."})
-    return {
-        "custom_id": ev.custom_id,
-        "params": {
-            "model": cfg.model,
-            "max_tokens": cfg.max_tokens,
-            "system": [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
-            "messages": [{"role": "user", "content": content}],
-            "output_config": {"effort": cfg.effort, "format": {"type": "json_schema", "schema": LABEL_SCHEMA}},
+    return content
+
+
+class LabelError(RuntimeError):
+    pass
+
+
+class UsageLimited(LabelError):
+    """订阅额度用完或被限流：本轮停下，留给下一轮。"""
+
+
+@dataclass
+class Reply:
+    label: dict
+    model: str | None = None
+    usage: dict = field(default_factory=dict)
+    cost_usd: float | None = None  # Claude Code 按标价折算的等值金额；订阅不另外计费
+    utilization: dict = field(default_factory=dict)  # {"five_hour": 0.43, "seven_day": 0.39}
+
+
+def parse_stream(stdout: str, returncode: int = 0, stderr: str = "") -> Reply:
+    """解析 ``claude -p --output-format stream-json`` 的输出。"""
+    result, rate = None, {}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("type") == "result":
+            result = msg
+        elif msg.get("type") == "rate_limit_event":
+            rate = msg.get("rate_limit_info") or {}
+    windows = rate.get("unifiedWindows") or {}
+    utilization = {k: w.get("utilization") for k, w in windows.items() if isinstance(w, dict)}
+    if rate.get("status") == "rejected":
+        raise UsageLimited(f"{rate.get('rateLimitType')} window rejected")
+    if result is None:
+        raise LabelError(f"no result (exit {returncode}): {(stderr or '').strip()[-300:]}")
+    if result.get("is_error") or result.get("subtype") != "success":
+        text = str(result.get("result") or result.get("errors") or result.get("subtype"))[:300]
+        if "limit" in text.lower():
+            raise UsageLimited(text)
+        raise LabelError(f"claude error ({result.get('subtype')}): {text}")
+    label = result.get("structured_output")
+    if not isinstance(label, dict):
+        raise LabelError("result has no structured_output")
+    usage = result.get("usage") or {}
+    return Reply(
+        label=label,
+        model=next(iter(result.get("modelUsage") or {}), None),
+        usage={
+            k: usage.get(k, 0)
+            for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
         },
-    }
+        cost_usd=result.get("total_cost_usd"),
+        utilization=utilization,
+    )
 
 
-def estimate(n_events: int, cfg: LabelConfig, out_tokens: int = 700) -> dict:
-    """粗估：每帧约 300 token 图像 + 文字；输出含思考约 700 token（以试跑实测为准）。"""
-    tin = n_events * (cfg.frames_per_event * (IMAGE_TOKENS_PER_FRAME + 40) + 1100)
-    tout = n_events * out_tokens
-    price = PRICES.get(cfg.model)
-    usd = None if price is None else round((tin * price[0] + tout * price[1]) / 1e6 * 0.5, 2)
-    return {"events": n_events, "input_tokens": tin, "output_tokens": tout, "model": cfg.model, "usd_batch": usd}
+class ClaudeCode:
+    """一次调用标一个事件。``run`` 可替换，测试里不真正启动进程。"""
+
+    def __init__(self, cfg: LabelConfig, cwd: Path, run=subprocess.run):
+        self.cfg = cfg
+        self.cwd = Path(cwd)
+        self._run = run
+
+    def argv(self) -> list[str]:
+        return [
+            self.cfg.claude_bin,
+            "-p",
+            "--model",
+            self.cfg.model,
+            "--effort",
+            self.cfg.effort,
+            "--system-prompt",
+            SYSTEM_PROMPT,
+            "--json-schema",
+            json.dumps(LABEL_SCHEMA, separators=(",", ":")),
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ]
+
+    def label(self, content: list[dict]) -> Reply:
+        # 空的工作目录：不会读到任何项目的 CLAUDE.md
+        self.cwd.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({"type": "user", "message": {"role": "user", "content": content}})
+        env = {**os.environ, "DISABLE_AUTOUPDATER": "1"}
+        try:
+            proc = self._run(
+                self.argv(),
+                input=line + "\n",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=self.cfg.timeout_s,
+                cwd=self.cwd,
+                env=env,
+            )
+        except FileNotFoundError as e:
+            raise LabelError(f"claude CLI not found: {self.cfg.claude_bin}") from e
+        except subprocess.TimeoutExpired as e:
+            raise LabelError(f"claude timed out after {self.cfg.timeout_s}s") from e
+        return parse_stream(proc.stdout, proc.returncode, proc.stderr)
 
 
 class LabelStore:
-    """labels/vlm/ 下的永久存档：每天一个 jsonl；批次状态在 batches.jsonl。"""
+    """labels/vlm/ 下的永久存档：每个事件日期一个 jsonl，每行一个事件。"""
 
     def __init__(self, data_dir: Path):
         self.root = Path(data_dir) / "labels" / "vlm"
         self.root.mkdir(parents=True, exist_ok=True)
-        self.batches_path = self.root / "batches.jsonl"
+
+    def path(self, day: str) -> Path:
+        return self.root / f"{day.replace('-', '')}.jsonl"
+
+    def records(self, day: str) -> list[dict]:
+        path = self.path(day)
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def labeled_keys(self, day: str, model: str) -> set[tuple[str, str, str]]:
-        path = self.root / f"{day.replace('-', '')}.jsonl"
-        keys = set()
-        if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                rec = json.loads(line)
-                if rec["model"] == model and rec["prompt_version"] == PROMPT_VERSION and rec.get("label"):
-                    keys.add((rec["camera_id"], rec["event_date"], rec["event"]))
-        return keys
+        return {
+            (r["camera_id"], r["event_date"], r["event"])
+            for r in self.records(day)
+            if r.get("model") == model and r.get("prompt_version") == PROMPT_VERSION and r.get("label")
+        }
 
-    def batches(self) -> list[dict]:
-        if not self.batches_path.exists():
-            return []
-        latest: dict[str, dict] = {}
-        for line in self.batches_path.read_text(encoding="utf-8").splitlines():
-            rec = json.loads(line)
-            latest[rec["batch_id"]] = {**latest.get(rec["batch_id"], {}), **rec}
-        return list(latest.values())
-
-    def pending_keys(self, model: str) -> set[tuple[str, str, str]]:
-        keys = set()
-        for b in self.batches():
-            if b.get("state") == "submitted" and b.get("model") == model:
-                keys.update(tuple(k) for k in b["events"].values())
-        return keys
-
-    def add_batch(self, rec: dict) -> None:
-        with self.batches_path.open("a", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-    def add_label(self, rec: dict) -> None:
-        path = self.root / f"{rec['event_date'].replace('-', '')}.jsonl"
-        with path.open("a", encoding="utf-8", newline="\n") as f:
+    def add(self, rec: dict) -> None:
+        with self.path(rec["event_date"]).open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def make_client():
-    """真正的 API 客户端。凭据由部署方放在环境里（ANTHROPIC_API_KEY 或 ant auth login 的配置），代码不读不写。"""
-    import anthropic  # 可选依赖：pip install anthropic
+def recent_days(now: datetime, n: int) -> list[str]:
+    """最近 n 个 JST 日期，旧的在前（离删除最近的先标）。"""
+    today = now.astimezone(JST).date()
+    return [(today - timedelta(days=i)).isoformat() for i in range(n - 1, -1, -1)]
 
-    return anthropic.Anthropic()
+
+def _record(ev: EventFrames, cfg: LabelConfig, reply: Reply) -> dict:
+    rec = {
+        "camera_id": ev.camera.id,
+        "event_date": ev.event_date,
+        "event": ev.event,
+        "labeler": "vlm",
+        "backend": "claude-code",
+        "model": cfg.model,
+        "model_used": reply.model,
+        "effort": cfg.effort,
+        "prompt_version": PROMPT_VERSION,
+        "frames": ev.frames,
+        "created_utc": iso_utc(utcnow()),
+        "label": reply.label,
+        "usage": reply.usage,
+        "cost_usd_equiv": reply.cost_usd,
+    }
+    n = len(reply.label.get("per_frame_grade") or [])
+    if n != len(ev.frames):
+        rec["warning"] = f"per_frame_grade has {n} items for {len(ev.frames)} frames"
+    return rec
 
 
-def submit(
-    client,
+def run_labels(
+    runner,
     store: FrameStore,
     labels: LabelStore,
     cameras: list[Camera],
@@ -336,102 +449,59 @@ def submit(
     limit: int | None = None,
     dry_run: bool = False,
 ) -> dict:
+    """给这些日期上还没有标签的事件逐个打分。返回统计；``stopped`` 说明为什么提前停下。"""
     now = now or utcnow()
-    pending = labels.pending_keys(cfg.model)
-    events: list[EventFrames] = []
-    skipped_total: dict[str, int] = {}
+    todo: list[EventFrames] = []
+    skipped: dict[str, int] = {}
     for day in days:
-        cands, skipped = candidate_events(store, cameras, day, cfg, now)
+        cands, sk = candidate_events(store, cameras, day, cfg, now)
+        for k, v in sk.items():
+            skipped[k] = skipped.get(k, 0) + v
         done = labels.labeled_keys(day, cfg.model)
-        for k, v in skipped.items():
-            skipped_total[k] = skipped_total.get(k, 0) + v
-        events += [e for e in cands if e.key not in done and e.key not in pending]
-    if limit is not None:
-        events = events[:limit]
-    summary = {"days": days, "events": len(events), "skipped": skipped_total, "estimate": estimate(len(events), cfg)}
-    if dry_run or not events:
-        return summary
-    requests = [build_request(e, store.data_dir, cfg) for e in events]
-    batch = client.messages.batches.create(requests=requests)
-    labels.add_batch(
-        {
-            "batch_id": batch.id,
-            "state": "submitted",
-            "model": cfg.model,
-            "effort": cfg.effort,
-            "prompt_version": PROMPT_VERSION,
-            "submitted_utc": iso_utc(now),
-            "events": {e.custom_id: list(e.key) for e in events},
-            "frames": {e.custom_id: e.frames for e in events},
-        }
-    )
-    log.info("label: submitted batch %s with %d events (%s)", batch.id, len(events), cfg.model)
-    summary["batch_id"] = batch.id
-    return summary
-
-
-def collect(client, labels: LabelStore, *, now: datetime | None = None) -> dict:
-    now = now or utcnow()
-    out = {"batches": 0, "labels": 0, "errors": 0, "still_running": 0}
-    for b in labels.batches():
-        if b.get("state") != "submitted":
+        todo += [e for e in cands if e.key not in done]
+    cap = cfg.max_events if limit is None else min(limit, cfg.max_events)
+    out = {
+        "days": days,
+        "model": cfg.model,
+        "todo": len(todo),
+        "skipped": skipped,
+        "labeled": 0,
+        "failed": 0,
+        "stopped": None,
+        "utilization": {},
+        "cost_usd_equiv": 0.0,
+    }
+    if dry_run:
+        return out
+    streak = 0
+    for ev in todo[:cap]:
+        try:
+            reply = runner.label(event_content(ev, store.data_dir))
+        except UsageLimited as e:
+            out["stopped"] = f"usage limit: {e}"
+            log.warning("label: stopping, %s", e)
+            break
+        except (LabelError, OSError) as e:
+            out["failed"] += 1
+            streak += 1
+            log.warning("label: %s failed: %s", ev.custom_id, e)
+            if streak >= cfg.max_consecutive_failures:
+                out["stopped"] = f"{streak} consecutive failures"
+                break
             continue
-        status = client.messages.batches.retrieve(b["batch_id"])
-        if status.processing_status != "ended":
-            out["still_running"] += 1
-            continue
-        out["batches"] += 1
-        usage_total = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0}
-        for result in client.messages.batches.results(b["batch_id"]):
-            key = b["events"].get(result.custom_id)
-            if key is None:
-                continue
-            rec = {
-                "camera_id": key[0],
-                "event_date": key[1],
-                "event": key[2],
-                "labeler": "vlm",
-                "model": b["model"],
-                "effort": b.get("effort"),
-                "prompt_version": b["prompt_version"],
-                "batch_id": b["batch_id"],
-                "frames": b["frames"].get(result.custom_id, []),
-                "created_utc": iso_utc(now),
-                "label": None,
-                "error": None,
-            }
-            if result.result.type == "succeeded":
-                msg = result.result.message
-                usage = {k: getattr(msg.usage, k, 0) or 0 for k in usage_total}
-                for k in usage_total:
-                    usage_total[k] += usage[k]
-                rec["usage"] = usage
-                text = next((blk.text for blk in msg.content if blk.type == "text"), "")
-                if msg.stop_reason == "refusal":
-                    rec["error"] = "refusal"
-                else:
-                    try:
-                        rec["label"] = json.loads(text)
-                    except json.JSONDecodeError:
-                        rec["error"] = f"invalid JSON (stop_reason={msg.stop_reason})"
-                    else:
-                        n = len(rec["frames"])
-                        if len(rec["label"].get("per_frame_grade", [])) != n:
-                            rec["warning"] = (
-                                f"per_frame_grade has {len(rec['label'].get('per_frame_grade', []))} items for {n} frames"
-                            )
-            else:
-                rec["error"] = result.result.type
-            if rec["error"]:
-                out["errors"] += 1
-            else:
-                out["labels"] += 1
-            labels.add_label(rec)
-        labels.add_batch({"batch_id": b["batch_id"], "state": "collected", "collected_utc": iso_utc(now), "usage": usage_total})
-        log.info("label: collected batch %s", b["batch_id"])
+        streak = 0
+        labels.add(_record(ev, cfg, reply))
+        out["labeled"] += 1
+        out["cost_usd_equiv"] += reply.cost_usd or 0.0
+        out["utilization"] = reply.utilization
+        used = [v for v in reply.utilization.values() if isinstance(v, int | float)]
+        if used and max(used) >= cfg.max_utilization:
+            out["stopped"] = f"subscription utilization {max(used):.2f} >= {cfg.max_utilization}"
+            log.info("label: pausing, %s", out["stopped"])
+            break
+    else:
+        if len(todo) > cap:
+            out["stopped"] = f"reached max_events {cap}"
+    out["cost_usd_equiv"] = round(out["cost_usd_equiv"], 4)
+    log.info("label: %d labeled, %d failed, %d todo (%s)", out["labeled"], out["failed"], len(todo), out["stopped"] or "done")
     return out
-
-
-def today_and_yesterday(now: datetime | None = None) -> list[str]:
-    d = (now or utcnow()).astimezone(JST).date()
-    return [(d - timedelta(days=1)).isoformat(), d.isoformat()]

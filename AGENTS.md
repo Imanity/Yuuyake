@@ -23,7 +23,7 @@ src/yuuyake/          Python 包（src 布局，部署时用 PYTHONPATH=src，�
   sources/            相机源适配器：URL 规则、页面解析、目录构建
   collector/          采集：窗口、常驻循环、补采、存储索引、健康检查
   forecast/           预报：模式选运行规则、Open-Meteo 客户端、基线指数 v0、发布与存档、评估
-  labeling/           标注：视觉大模型弱标签（批处理）
+  labeling/           标注：视觉大模型弱标签（经 VM 上的 Claude Code 调用）
   viz/ glowindex/     后续阶段（目前只有模块说明）
   solar.py catalog.py httpclient.py jpeg.py settings.py timeutil.py cli.py
 config/collector.toml 采集器配置
@@ -52,7 +52,7 @@ docs/                 规划、设计、进度、运维与调研文档
 - 气象厅图像适用《公共データ利用規約（第1.0版）》：任何对外展示、发布的产物都要注明「出典：気象庁ホームページ」。
 - 对公众发布预报前，先确认是否需要《気象業務法》第 17 条的予報業務許可（见 roadmap 文档「法律」一节）。
 - Open-Meteo：免费层只限非商业，每天 10,000 次调用（每个坐标算 1 次）；对外展示注明「Weather data by Open-Meteo.com」。新增调用前先估算次数（`forecast issue --dry-run`），细节见 [forecast-data-sources.md](docs/research/forecast-data-sources.md)。
-- Anthropic API（标注）：会产生费用。启用、换模型、提高思考深度或扩大范围前先问项目负责人；凭据只放在 VM 的 `~/.config/yuuyake/label.env`（0600），不进仓库、不进日志。
+- 标注通过 VM 上已登录的 Claude Code（`claude -p`）调用，用的是项目负责人的 Claude 订阅额度，和项目负责人自己的使用共用。换模型、提高思考深度、调高 `max_utilization` 或扩大范围前先问项目负责人；不读取、不复制、不记录 Claude Code 的登录凭据，也不改用 API key。
 
 ## 数据
 

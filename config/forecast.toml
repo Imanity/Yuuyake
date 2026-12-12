@@ -1,7 +1,7 @@
 # 预报发布配置（python -m yuuyake forecast ...）。说明见 docs/DESIGN.md「预报」。
 [forecast]
 # Open-Meteo 的模型名；各模型的起报周期和发布延迟在 src/yuuyake/forecast/models.py。
-models = ["jma_msm", "ecmwf_ifs", "gfs_seamless", "icon_seamless"]
+models = ["jma_msm", "ecmwf_ifs"]
 # 沿太阳方位角的采样距离（km），第一个必须是 0（观测点本身）。
 # 近处（≤50 km）看中高云能不能当画布，远处（100–300 km）看低云会不会挡住掠射的阳光。
 distances_km = [0, 25, 50, 100, 200, 300]

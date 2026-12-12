@@ -31,8 +31,8 @@
 | --- | --- | --- | --- | --- | --- |
 | 气象厅 MSM 5 km | `jma_msm` | `jma_msm` | 15:00 → 18:30 UTC，约 3.5 小时 | 3 小时 | 4 小时 |
 | ECMWF IFS 9 km | `ecmwf_ifs` | `ecmwf_ifs` | 12:00 → 18:28，约 6.5 小时 | 6 小时 | 7 小时 |
-| NCEP GFS | `gfs_seamless` | `ncep_gfs013` | 06:00 → 11:28，约 5.5 小时 | 6 小时 | 6 小时 |
-| DWD ICON 全球 | `icon_seamless` | 未找到 | —— | 6 小时 | 5 小时 |
+| NCEP GFS | `gfs_seamless` | `ncep_gfs013` | 06:00 → 11:28，约 5.5 小时 | 6 小时 | 不使用 |
+| DWD ICON 全球 | `icon_seamless` | 未找到 | —— | 6 小时 | 不使用 |
 | ECMWF AIFS | `ecmwf_aifs025_single` | 同名 | 12:00 → 17:37 | 6 小时 | 暂未使用 |
 | 气象厅 GSM | `jma_gsm` | 同名 | 06:00 → 15:32 | 6 小时 | 暂未使用（0.5°，太粗） |
 
@@ -52,23 +52,19 @@
 | --- | --- |
 | jma_msm（0.05°） | 约 909 |
 | ecmwf_ifs（0.1°） | 约 800 |
-| gfs_seamless（0.15°） | 约 705 |
-| icon_seamless（0.15°） | 约 705 |
-| **合计** | **约 3,100 次调用 / 次发布** |
+| **合计** | **约 1,700 次调用 / 次发布** |
 
-每天发布 2 次，约 6,200 次，在每天 10,000 次以内。剩下的额度够每天补算约 1 次历史发布。
+每天发布 2 次，约 3,400 次，在每天 10,000 次以内。剩下的额度够每天补算约 3 次历史发布。最初还用了 GFS、ICON（各约 705 点，合计约 3,100 次），2026-12-13 按项目负责人决定去掉。
 
-## 视觉大模型标注的费用（2026-12-13）
+## 视觉大模型标注（2026-12-13）
 
-价格取自 Anthropic 2026-11 的公开价目，批处理在此基础上打 5 折，以官方价格页为准。按每天 182 个事件、每个事件 6 帧估算：每帧约 300 token，加上标注手册和说明约 2,900 token 输入；输出含思考按约 700 token 计。
+标注不走付费 API，而是经 VM 上已登录的 Claude Code（Claude Pro 订阅）调用 Haiku 5.5，不另外计费，但占用订阅额度。实测：
 
-| 模型 | 输入 / 输出（美元每百万 token） | 每月（批处理） |
-| --- | --- | --- |
-| Claude Opus 5.5 | 4 / 20 | 约 $73 |
-| Claude Sonnet 5.5 | 2 / 10 | 约 $36 |
-| Claude Haiku 5.5 | 0.10 / 0.50 | 约 $2 |
-
-输出 token 受思考深度影响最大，实际费用以试跑实测为准。`python -m yuuyake label estimate` 可以按当天的实际事件数重新估算。
+- `claude -p --input-format stream-json --output-format stream-json --verbose` 可以经 stdin 传入带图像块的消息；
+- `--json-schema` 生效，结果在 `result` 记录的 `structured_output` 字段；
+- `--setting-sources ""`、`--tools ""` 可用；`--bare` 只认 API key，不读订阅登录，不能用；
+- 输出流里有 `rate_limit_event`，给出 5 小时和 7 天窗口的 `utilization`（0–1）和 `status`，据此在占用过高时停下；
+- `result` 里的 `total_cost_usd` 是按标价折算的等值金额，订阅不另外计费。
 
 ## 来源
 

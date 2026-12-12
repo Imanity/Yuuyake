@@ -11,10 +11,8 @@
   forecast backfill  按历史发布时刻补算预报（只用当时已可用的模式运行）
   forecast show      查看最近一次发布的结果
   forecast evaluate  按事件对齐预报存档与标签，比较各方法的成绩
-  label submit       把已结束、未标注的事件提交给视觉大模型打分（批处理）
-  label collect      取回已完成批次的标签
-  label daily        定时任务：先取回，再提交昨天和今天
-  label estimate     估算事件数和费用（不调用 API）
+  label run          用 Claude Code（订阅）给最近几天未标注的事件打分（定时任务）
+  label show         查看某天的标签
   windows            查看某天各相机的采集窗口
   status             查询运行中采集器的健康状态
 """
@@ -242,6 +240,7 @@ def cmd_forecast_show(args, settings: Settings) -> int:
         ens = e["ensemble"]
         per = " ".join(f"{m.split('_')[0]}={s['grade'] if s['grade'] is not None else '-'}" for m, s in e["scores"].items())
         when = datetime.fromisoformat(e["event_utc"].replace("Z", "+00:00")).astimezone(JST)
+
         def show(x):
             return "-" if x is None else x
 
@@ -261,48 +260,57 @@ def cmd_forecast_evaluate(args, settings: Settings) -> int:
     return 0
 
 
-def _label_days(args) -> list[str]:
-    from yuuyake.labeling.vlm import today_and_yesterday
-
-    return args.date or today_and_yesterday()
-
-
-def cmd_label_submit(args, settings: Settings, dry_run: bool = False) -> int:
+def cmd_label_run(args, settings: Settings) -> int:
     from yuuyake.collector.store import FrameStore
     from yuuyake.labeling import vlm
+    from yuuyake.timeutil import utcnow
 
     cfg = vlm.load_label_config(args.label_config)
+    days = args.date or vlm.recent_days(utcnow(), cfg.lookback_days)
+    runner = vlm.ClaudeCode(cfg, settings.data_dir / "state" / "label-cwd")
     store = FrameStore(settings.data_dir)
-    client = None if (dry_run or args.dry_run) else vlm.make_client()
-    summary = vlm.submit(
-        client,
-        store,
-        vlm.LabelStore(settings.data_dir),
-        _cameras(settings, args.camera),
-        _label_days(args),
-        cfg,
-        limit=args.limit,
-        dry_run=dry_run or args.dry_run,
-    )
-    store.close()
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
+    try:
+        out = vlm.run_labels(
+            runner,
+            store,
+            vlm.LabelStore(settings.data_dir),
+            _cameras(settings, args.camera),
+            days,
+            cfg,
+            limit=args.limit,
+            dry_run=args.dry_run,
+        )
+    finally:
+        store.close()
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 1 if out["stopped"] and "consecutive failures" in out["stopped"] else 0
 
 
-def cmd_label_estimate(args, settings: Settings) -> int:
-    return cmd_label_submit(args, settings, dry_run=True)
+def cmd_label_show(args, settings: Settings) -> int:
+    from collections import Counter
 
-
-def cmd_label_collect(args, settings: Settings) -> int:
     from yuuyake.labeling import vlm
+    from yuuyake.timeutil import utcnow
 
-    print(json.dumps(vlm.collect(vlm.make_client(), vlm.LabelStore(settings.data_dir)), indent=2))
+    day = args.date or vlm.recent_days(utcnow(), 1)[0]
+    recs = [r for r in vlm.LabelStore(settings.data_dir).records(day) if r.get("label")]
+    if args.model:
+        recs = [r for r in recs if r["model"] == args.model]
+    names = {c.id: c for c in _cameras(settings)}
+    usable = [r for r in recs if r["label"].get("usable")]
+    grades = Counter(r["label"]["grade"] for r in usable)
+    print(
+        f"{day}：{len(recs)} 个事件有标签，可用 {len(usable)} 个；等级分布 "
+        + " ".join(f"{g}级={grades.get(g, 0)}" for g in range(5))
+    )
+    for r in sorted(usable, key=lambda r: -r["label"]["grade"])[: args.top]:
+        cam = names.get(r["camera_id"])
+        lab = r["label"]
+        print(
+            f"  {r['camera_id'].split('_')[-1]} {r['event']:7s} 等级 {lab['grade']}  {lab['colored_cloud_share']:>7}  "
+            f"{lab['confidence']:6s} {cam.name if cam else ''}  {lab['notes']}"
+        )
     return 0
-
-
-def cmd_label_daily(args, settings: Settings) -> int:
-    rc = cmd_label_collect(args, settings)
-    return rc | cmd_label_submit(args, settings)
 
 
 def cmd_windows(args, settings: Settings) -> int:
@@ -396,19 +404,18 @@ def build_parser() -> argparse.ArgumentParser:
     fe.set_defaults(func=cmd_forecast_evaluate)
 
     lb = sub.add_parser("label", help="视觉大模型弱标签").add_subparsers(dest="sub", required=True)
-    for name, func, text in (
-        ("submit", cmd_label_submit, "提交批处理"),
-        ("estimate", cmd_label_estimate, "估算费用"),
-        ("daily", cmd_label_daily, "取回 + 提交（定时任务）"),
-    ):
-        lp = lb.add_parser(name, help=text)
-        lp.add_argument("--date", action="append", help="事件日期 YYYY-MM-DD（JST），可重复；默认昨天和今天")
-        lp.add_argument("--camera", action="append")
-        lp.add_argument("--limit", type=int, help="最多提交几个事件（试跑用）")
-        lp.add_argument("--dry-run", action="store_true", help="只统计，不调用 API")
-        lp.add_argument("--label-config", help="默认 config/labeling.toml")
-        lp.set_defaults(func=func)
-    lb.add_parser("collect", help="取回已完成的批次").set_defaults(func=cmd_label_collect)
+    lr = lb.add_parser("run", help="给未标注的事件打分（Claude Code，订阅额度）")
+    lr.add_argument("--date", action="append", help="事件日期 YYYY-MM-DD（JST），可重复；默认最近 lookback_days 天")
+    lr.add_argument("--camera", action="append")
+    lr.add_argument("--limit", type=int, help="最多标几个事件（试跑用）")
+    lr.add_argument("--dry-run", action="store_true", help="只统计待标事件，不调用 Claude")
+    lr.add_argument("--label-config", help="默认 config/labeling.toml")
+    lr.set_defaults(func=cmd_label_run)
+    ls = lb.add_parser("show", help="查看某天的标签")
+    ls.add_argument("--date", help="事件日期 YYYY-MM-DD（JST），默认今天")
+    ls.add_argument("--model", help="只看这个模型的标签")
+    ls.add_argument("--top", type=int, default=20)
+    ls.set_defaults(func=cmd_label_show)
 
     win = sub.add_parser("windows", help="查看采集窗口")
     win.add_argument("--date", help="YYYY-MM-DD（JST），默认今天")

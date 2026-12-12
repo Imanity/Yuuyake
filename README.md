@@ -4,7 +4,7 @@
 
 当前阶段：**数据采集 + 基线预报**。
 - 采集器在每台气象厅火山监视相机所在地的日出、日落前后窗口内，每分钟轮询一次，存下上游产生的每一帧（上游每 2 分钟一帧）；
-- 每天两次发布基线预报（4 个数值模式的分层云量 + 日光路径），永久存档，以后与相机实况标签对齐评估；
+- 每天两次发布基线预报（气象厅 MSM 和 ECMWF 的分层云量 + 日光路径），永久存档，以后与相机实况标签对齐评估；
 - 都部署在 GCP VM 上，由 Remote Dashboard 监控。
 
 ## 快速开始
@@ -22,7 +22,8 @@ python -m yuuyake collect prune --dry-run         # 看哪些过期原图会被�
 python -m yuuyake forecast issue --dry-run        # 估算一次预报发布的调用次数
 python -m yuuyake forecast issue --camera 31401   # 发布一次预报（调用 Open-Meteo）并存档
 python -m yuuyake forecast show                   # 查看最近一次发布
-python -m yuuyake label estimate                  # 估算弱标签的事件数和费用（不调用 API）
+python -m yuuyake label run --dry-run             # 待标注的事件数（不调用 Claude）
+python -m yuuyake label show --date 2026-12-12    # 某天的弱标签
 python -m unittest discover -s tests -t tests     # 测试（不访问网络）
 ```
 
@@ -41,4 +42,4 @@ python -m unittest discover -s tests -t tests     # 测试（不访问网络）
 
 相机图像：出典：気象庁ホームページ（[監視カメラ画像](https://www.data.jma.go.jp/vois/data/obs/volcam/volcam.php)），依《公共データ利用規約（第1.0版）》使用。图像和派生数据不包含在本仓库中。
 
-数值预报：Weather data by [Open-Meteo.com](https://open-meteo.com/)（CC BY 4.0），模式来自气象厅 MSM、ECMWF IFS、NCEP GFS、DWD ICON。
+数值预报：Weather data by [Open-Meteo.com](https://open-meteo.com/)（CC BY 4.0），模式来自气象厅 MSM、ECMWF IFS。
