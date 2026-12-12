@@ -1,0 +1,27 @@
+# 模板：@USER@ / @GROUP@ / @HOME@ 由 deploy/bin/deploy.sh 按部署用户渲染后安装到 /etc/systemd/system/
+[Unit]
+Description=Yuuyake 补采（最近 2 天已结束窗口中缺失的帧）
+Documentation=https://github.com/Imanity/Yuuyake/blob/main/docs/OPERATIONS.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@HOME@/apps/yuuyake/app
+Environment=PYTHONPATH=@HOME@/apps/yuuyake/app/src
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=YUUYAKE_DATA_DIR=@HOME@/.local/share/yuuyake
+EnvironmentFile=-@HOME@/.config/yuuyake/collector.env
+ExecStart=/usr/bin/python3 -m yuuyake collect backfill --days 2
+TimeoutStartSec=3h
+Nice=10
+CPUAccounting=yes
+MemoryAccounting=yes
+MemoryMax=200M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=@HOME@/.local/share/yuuyake

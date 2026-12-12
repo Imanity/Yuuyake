@@ -1,0 +1,10 @@
+[Unit]
+Description=Yuuyake 每日补采（22:30 JST，此时当天所有日落窗口均已结束）
+
+[Timer]
+OnCalendar=*-*-* 22:30:00 Asia/Tokyo
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

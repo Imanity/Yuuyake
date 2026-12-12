@@ -1,0 +1,111 @@
+#!/bin/bash
+# 部署或更新 Yuuyake 采集器：取指定版本到运行检出，跑测试，安装 systemd 单元，重启并做健康检查。
+# 用法：deploy.sh [分支、标签或完整 40 位提交号，默认 main] [--from <git 仓库 URL 或 bundle 路径>]
+#   --from  从别处取代码（例如 GitHub 尚未推送时用 git bundle 首次部署）；Remote Dashboard 只传版本号。
+# 测试、启动或健康检查失败时自动回到上一版本并重启服务。
+set -Eeuo pipefail
+ROOT="$HOME/apps/yuuyake"
+APP="$ROOT/app"
+DATA="$HOME/.local/share/yuuyake"
+REMOTE=https://github.com/Imanity/Yuuyake.git
+SERVICE=yuuyake-collector.service
+TIMER=yuuyake-backfill.timer
+UNITS=(yuuyake-collector.service yuuyake-backfill.service yuuyake-backfill.timer)
+HEALTH=http://127.0.0.1:8790/health
+REF=main
+FROM=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --from) FROM="${2:?--from 需要参数}"; shift 2 ;;
+    --from=*) FROM="${1#--from=}"; shift ;;
+    -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+    -*) echo "未知参数：$1" >&2; exit 2 ;;
+    *) REF="$1"; shift ;;
+  esac
+done
+
+mkdir -p "$ROOT/bin" "$DATA"
+exec 9>"$ROOT/.ops.lock"
+flock -w 600 9 || { echo "另一个部署仍在进行" >&2; exit 1; }
+
+if [ ! -d "$APP/.git" ]; then
+  git init -q "$APP"
+  git -C "$APP" remote add origin "$REMOTE"
+fi
+cd "$APP"
+prev="$(git rev-parse -q --verify HEAD || true)"
+switched=0
+
+healthy() {
+  for _ in $(seq 1 30); do
+    if curl -fsS -o /dev/null --max-time 2 "$HEALTH"; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# 单元文件是模板，按部署用户渲染后与已安装的比较，有变化才安装并 daemon-reload
+install_units() {
+  local changed=0 u rendered
+  rendered="$(mktemp -d)"
+  for u in "${UNITS[@]}"; do
+    sed -e "s|@USER@|$(id -un)|g" -e "s|@GROUP@|$(id -gn)|g" -e "s|@HOME@|$HOME|g" "deploy/systemd/$u" > "$rendered/$u"
+    if ! cmp -s "$rendered/$u" "/etc/systemd/system/$u"; then
+      sudo install -m 0644 "$rendered/$u" "/etc/systemd/system/$u"
+      changed=1
+    fi
+  done
+  rm -rf -- "$rendered"
+  if [ "$changed" = 1 ]; then sudo systemctl daemon-reload; fi
+}
+
+rollback() {
+  trap - ERR
+  set +e
+  if [ -z "$prev" ]; then
+    echo "首次部署失败，没有可回退的版本" >&2
+    exit 1
+  fi
+  echo "部署失败，回到 ${prev:0:12}" >&2
+  git checkout -q --force --detach "$prev"
+  if [ "$switched" = 1 ]; then
+    install_units
+    sudo systemctl restart "$SERVICE"
+    if healthy; then echo "已恢复上一版本" >&2; else echo "上一版本也未通过健康检查，请查看 journalctl -u $SERVICE" >&2; fi
+  fi
+  exit 1
+}
+trap rollback ERR
+
+if [ -n "$prev" ]; then echo "当前版本：$(git log -1 --format='%h %s')"; fi
+if [ -n "$FROM" ]; then
+  git fetch -q "$FROM" "$REF"
+else
+  git fetch -q --depth 1 origin "$REF"
+fi
+git checkout -q --force --detach FETCH_HEAD
+echo "目标版本：$(git log -1 --format='%h %s')"
+
+# 测试不访问网络，在 e2-small 上约 2 秒
+python3 -m unittest discover -s tests -t tests
+python3 -m compileall -q src
+
+switched=1
+install_units
+sudo systemctl enable -q "$SERVICE" "$TIMER"
+sudo systemctl restart "$SERVICE"
+sudo systemctl start "$TIMER"
+if ! healthy; then
+  echo "健康检查未通过：$HEALTH" >&2
+  sudo systemctl status --no-pager --lines=20 "$SERVICE" >&2 || true
+  false
+fi
+echo "健康检查通过：$(curl -fsS --max-time 2 "$HEALTH")"
+
+# 更新脚本自身：原子替换，正在执行的这份不受影响，下次部署生效
+if ! cmp -s deploy/bin/deploy.sh "$ROOT/bin/deploy.sh"; then
+  install -m 0755 deploy/bin/deploy.sh "$ROOT/bin/deploy.sh.new"
+  mv -f "$ROOT/bin/deploy.sh.new" "$ROOT/bin/deploy.sh"
+  echo "已更新 $ROOT/bin/deploy.sh"
+fi
+echo "部署完成：$(git rev-parse --short=12 HEAD)"

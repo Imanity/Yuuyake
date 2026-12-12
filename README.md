@@ -1,0 +1,34 @@
+# Yuuyake（夕焼け）
+
+面向日本的朝霞 / 晚霞（火烧云）预测。路线是「物理光线追踪 + 统计标定」，并用公开相机的实况图做弱标签来标定和微调。
+
+当前阶段：**数据采集**。采集器在每台气象厅火山监视相机所在地的日出、日落前后窗口内，每分钟轮询一次，存下上游产生的每一帧（上游每 2 分钟一帧），已部署在 GCP VM 上，由 Remote Dashboard 监控。
+
+## 快速开始
+
+需要 Python ≥ 3.11，采集器不依赖任何第三方包。
+
+```powershell
+$env:PYTHONPATH = "src"
+python -m yuuyake catalog list --facing west      # 朝西（拍晚霞）的相机
+python -m yuuyake windows                         # 今天各相机的采集窗口
+python -m yuuyake collect once                    # 立即跑一轮（窗口外不会下载）
+python -m yuuyake collect backfill --days 1       # 补采今天已结束窗口缺失的帧
+python -m yuuyake collect stats                   # 数据量与一年占用估算
+python -m unittest discover -s tests -t tests     # 测试（不访问网络）
+```
+
+数据默认写到 `./data`（可用 `YUUYAKE_DATA_DIR` 改）。
+
+## 文档
+
+- [AGENTS.md](AGENTS.md)：仓库规则（开发、合规、部署、文档）
+- [docs/PLAN.md](docs/PLAN.md)：阶段规划
+- [docs/DESIGN.md](docs/DESIGN.md)：设计
+- [docs/PROGRESS.md](docs/PROGRESS.md)：进度
+- [docs/OPERATIONS.md](docs/OPERATIONS.md)：部署与运维
+- [docs/research/](docs/research/)：参考模型、相机源、技术路线调研
+
+## 数据来源与署名
+
+相机图像：出典：気象庁ホームページ（[監視カメラ画像](https://www.data.jma.go.jp/vois/data/obs/volcam/volcam.php)），依《公共データ利用規約（第1.0版）》使用。图像和派生数据不包含在本仓库中。

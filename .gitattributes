@@ -1,0 +1,5 @@
+# 统一 LF：部署脚本和 systemd 单元在 Linux 上运行，CRLF 会导致 bash 报错。
+* text=auto eol=lf
+*.jpg binary
+*.png binary
+*.sqlite binary

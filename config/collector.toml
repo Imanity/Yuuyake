@@ -1,0 +1,44 @@
+# 采集器配置。部署环境用环境变量覆盖数据目录等（见 docs/OPERATIONS.md）。
+# 修改窗口或频率前先看 docs/DESIGN.md「采集窗口」和 docs/OPERATIONS.md「硬盘占用」。
+
+[collector]
+# 轮询周期（秒）。上游每 2 分钟出一帧，每分钟轮询保证新帧最迟约 1 分钟内被发现。
+poll_interval_s = 60
+# 每分钟的第几秒开始一轮（错开整分钟，等上游写完文件）。
+poll_offset_s = 20
+# 窗口结束后继续轮询的分钟数：相机页经 CDN 缓存最多滞后 10 分钟，留余量补齐窗口末尾的帧。
+tail_min = 15
+
+# 采集窗口：相对各相机所在地的日出 / 日落时刻（分钟）。
+[windows.sunrise]
+before_min = 60
+after_min = 40
+
+[windows.sunset]
+before_min = 40
+after_min = 60
+
+[http]
+# 默认不含任何个人信息；如需让上游联系到你，在部署环境设置 YUUYAKE_USER_AGENT。
+user_agent = "Mozilla/5.0 (compatible; skycam-archiver/0.1)"
+# 全局限速（请求 / 秒），所有线程共享。
+max_rps = 4.0
+workers = 4
+timeout_s = 20
+
+[health]
+host = "127.0.0.1"
+port = 8790
+
+[storage]
+# 剩余空间低于此值（GB）时暂停写入，健康检查转为失败。
+min_free_gb = 2.0
+
+[cameras]
+# 只采集这些 code；为空表示目录里所有启用且有图像的相机。
+include = []
+exclude = []
+
+[backfill]
+# 补采按 URL 猜测秒位，未命中也算请求，所以限速更低。
+max_rps = 2.0

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yuuyake"
+version = "0.1.0"
+description = "日本朝霞晚霞（火烧云）预测：公开相机采集、标注、CV 指数与预测模型"
+readme = "README.md"
+requires-python = ">=3.11"
+# 采集器只用标准库，部署到 VM 不需要 pip 安装任何依赖。
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+# 后续阶段按需启用（见 docs/PLAN.md），不要加进 dependencies，以免拖累采集器部署：
+# cv = ["numpy", "pillow"]
+# ml = ["scikit-learn", "lightgbm"]
+
+[project.scripts]
+yuuyake = "yuuyake.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

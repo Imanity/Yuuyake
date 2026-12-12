@@ -1,0 +1,42 @@
+# 模板：@USER@ / @GROUP@ / @HOME@ 由 deploy/bin/deploy.sh 按部署用户渲染后安装到 /etc/systemd/system/
+[Unit]
+Description=Yuuyake 相机采集（气象厅火山监视相机，日出日落窗口内每分钟轮询）
+Documentation=https://github.com/Imanity/Yuuyake/blob/main/docs/OPERATIONS.md
+After=network-online.target
+Wants=network-online.target
+# 5 分钟内失败 5 次即停止重试，避免反复崩溃刷日志
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@HOME@/apps/yuuyake/app
+Environment=PYTHONPATH=@HOME@/apps/yuuyake/app/src
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=YUUYAKE_DATA_DIR=@HOME@/.local/share/yuuyake
+# 可选：覆盖 User-Agent、端口等，见 deploy/collector.env.example
+EnvironmentFile=-@HOME@/.config/yuuyake/collector.env
+ExecStart=/usr/bin/python3 -m yuuyake collect run
+Restart=always
+RestartSec=10
+TimeoutStopSec=60
+CPUAccounting=yes
+MemoryAccounting=yes
+# 常驻约 30–40 MB；e2-small 只有 2 GB 内存，封顶避免影响同机其他服务
+MemoryHigh=120M
+MemoryMax=200M
+MemorySwapMax=100M
+TasksMax=32
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=@HOME@/.local/share/yuuyake
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

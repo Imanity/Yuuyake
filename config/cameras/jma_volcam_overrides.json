@@ -1,0 +1,23 @@
+{
+  "_comment": "人工维护，目录重建（catalog build-jma）不会覆盖本文件。facing：目视核实的镜头朝向 north/east/south/west；confidence：confirmed（画面直接证实）/ likely（间接证据）/ unverified；enabled: false 可停用某台；note：依据。2026-12-12 的核实用的是日出后约 15 分钟、日落前约 8 分钟的帧。",
+  "cameras": {
+    "31401": {"facing": "west", "confidence": "confirmed", "checked_on": "2026-12-12", "note": "日落前帧见被夕阳染橙的积云"},
+    "31101": {"facing": "west", "confidence": "confirmed", "checked_on": "2026-12-12", "note": "日出时山体正面受光，日落时逆光"},
+    "50601": {"facing": "west", "confidence": "confirmed", "checked_on": "2026-12-12", "note": "日落时桜島逆光，地平线偏暖色"},
+    "50902": {"facing": "west", "confidence": "confirmed", "checked_on": "2026-12-12", "note": "朝西看海，能看到海平线，日落帧天空偏暖色"},
+    "30201": {"facing": "west", "confidence": "confirmed", "checked_on": "2026-12-12", "note": "日落帧上方天空偏橙"},
+    "32001": {"facing": "west", "confidence": "likely", "checked_on": "2026-12-12", "note": "日落帧云带逆光、带橙边"},
+    "30504": {"facing": "west", "confidence": "likely", "checked_on": "2026-12-12", "note": "日落帧逆光"},
+    "11201": {"facing": "west", "confidence": "likely", "checked_on": "2026-12-12", "note": "日出时山体受光"},
+    "50302": {"facing": "east", "confidence": "confirmed", "checked_on": "2026-12-12", "note": "日出帧直接拍到太阳"},
+    "50602": {"facing": "east", "confidence": "confirmed", "checked_on": "2026-12-12", "note": "日出时桜島逆光"},
+    "51301": {"facing": "east", "confidence": "confirmed", "checked_on": "2026-12-12", "note": "日出逆光"},
+    "20401": {"facing": "east", "confidence": "confirmed", "checked_on": "2026-12-12", "note": "日出帧湖面上方发亮"},
+    "50401": {"facing": "east", "confidence": "likely", "checked_on": "2026-12-12", "note": "日出时山体呈逆光剪影；但到火山参考点的方位角只有 26°（东北偏北），需复核"},
+    "50301": {"facing": "east", "confidence": "likely", "checked_on": "2026-12-12", "note": "日落时山体正面受光"},
+    "50505": {"facing": "east", "confidence": "likely", "checked_on": "2026-12-12", "note": "日落时山体正面受光"},
+    "31601": {"confidence": "unverified", "checked_on": "2026-12-12", "note": "看向海面，方位角 40°，可能拍得到朝霞，需复核"},
+    "50501": {"confidence": "unverified", "checked_on": "2026-12-12", "note": "此前按地理位置猜测朝西，但目录方位角为 355°（朝北），以目录为准，需复核"},
+    "31602": {"confidence": "unverified", "checked_on": "2026-12-12", "note": "2026-12-12 帧全黑，疑似停用或故障"}
+  }
+}
