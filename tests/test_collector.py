@@ -6,7 +6,14 @@ import urllib.request
 from datetime import date, timedelta
 from pathlib import Path
 
-from helpers import FakeClient, jpeg_response, listing_html, make_camera, make_jpeg, make_settings
+from helpers import (
+    FakeClient,
+    jpeg_response,
+    listing_html,
+    make_camera,
+    make_jpeg,
+    make_settings,
+)
 
 from yuuyake.collector.backfill import backfill
 from yuuyake.collector.health import make_server

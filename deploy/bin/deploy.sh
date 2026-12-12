@@ -1,5 +1,5 @@
 #!/bin/bash
-# 部署或更新 Yuuyake 采集器：取指定版本到运行检出，跑测试，安装 systemd 单元，重启并做健康检查。
+# 部署或更新 Yuuyake（采集器常驻服务 + 补采、预报定时任务）：取指定版本到运行检出，跑测试，安装 systemd 单元，重启并做健康检查。
 # 用法：deploy.sh [分支、标签或完整 40 位提交号，默认 main] [--from <git 仓库 URL 或 bundle 路径>]
 #   --from  从别处取代码（例如 GitHub 尚未推送时用 git bundle 首次部署）；Remote Dashboard 只传版本号。
 # 测试、启动或健康检查失败时自动回到上一版本并重启服务。
@@ -9,8 +9,8 @@ APP="$ROOT/app"
 DATA="$HOME/.local/share/yuuyake"
 REMOTE=https://github.com/Imanity/Yuuyake.git
 SERVICE=yuuyake-collector.service
-TIMER=yuuyake-backfill.timer
-UNITS=(yuuyake-collector.service yuuyake-backfill.service yuuyake-backfill.timer)
+TIMERS=(yuuyake-backfill.timer yuuyake-forecast.timer yuuyake-label.timer)
+UNITS=(yuuyake-collector.service yuuyake-backfill.service yuuyake-backfill.timer yuuyake-forecast.service yuuyake-forecast.timer yuuyake-label.service yuuyake-label.timer)
 HEALTH=http://127.0.0.1:8790/health
 REF=main
 FROM=""
@@ -99,9 +99,9 @@ python3 -m compileall -q src
 
 switched=1
 install_units
-sudo systemctl enable -q "$SERVICE" "$TIMER"
+sudo systemctl enable -q "$SERVICE" "${TIMERS[@]}"
 restart_service
-sudo systemctl start "$TIMER"
+sudo systemctl start "${TIMERS[@]}"
 if ! healthy; then
   echo "健康检查未通过：$HEALTH" >&2
   sudo systemctl status --no-pager --lines=20 "$SERVICE" >&2 || true

@@ -1,0 +1,11 @@
+# 视觉大模型弱标签（python -m yuuyake label ...）。说明见 docs/DESIGN.md「标注」。
+# 只有部署方在 ~/.config/yuuyake/label.env 里放了凭据、并装好 SDK 之后，定时任务才会真正调用 API。
+[vlm]
+# claude-opus-5-5 | claude-sonnet-5-5 | claude-haiku-5-5；也可以用环境变量 YUUYAKE_LABEL_MODEL 覆盖。
+model = "claude-opus-5-5"
+# 思考深度：low | medium | high。越高越贵，先用试跑比较一致性再定。
+effort = "medium"
+# 每个事件均匀取几帧（跳过画面冻结的帧）；少于 min_frames 的事件不标。
+frames_per_event = 6
+min_frames = 3
+max_tokens = 8000

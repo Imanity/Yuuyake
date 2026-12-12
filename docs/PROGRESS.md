@@ -7,7 +7,31 @@
 - 阶段 0（数据采集）进行中：气象厅火山监视相机采集器已在 GCP VM 上运行，Remote Dashboard 可监控（项目 `yuuyake`）。
 - 代码在 GitHub `Imanity/Yuuyake` 的 main 分支，VM 从 GitHub 部署，Dashboard 的「部署」按钮可用。
 - **硬盘**：窗口 −20/+15 分钟、原图保留 30 天后，一年后合计约 2.5 GB，系统盘不用扩容（见 OPERATIONS「硬盘占用」）。
-- 下一步见 [PLAN.md](PLAN.md) 阶段 0 未勾选项，优先级：预报存档 → 朝向复核。
+- 预报：每天 01:00、13:00 JST 发布基线预报 v0（MSM / ECMWF / GFS / ICON 分层云量 + 日光路径），永久存档。
+- 标注：视觉大模型弱标签的代码已就绪，**等确认模型和预算后启用**。截止 2027-01-11，第一批原图那天删除。
+- 下一步见 [PLAN.md](PLAN.md)「关键路径」：启用弱标签 → 人工金标准 → 第一版标定层。
+
+## 2026-12-13（三）：开始做预测
+
+- 核实预报数据源（见 [research/forecast-data-sources.md](research/forecast-data-sources.md)）：
+  - Open-Meteo Single Runs API 能按起报时刻取回分层云量的历史运行（2026-04 起）；
+  - Previous Runs API 只有总云量；
+  - 计费按坐标点数；
+  - 实测各模式起报到可取的延迟。
+  - 结论：预报数据可以事后补取，**瓶颈是标签**，而原图第一批在 2027-01-11 删除。
+- PLAN 增加「怎样算『最准』」：评价单元、标签、指标、必须超过的对照、关键路径。
+- 新增 `forecast` 模块：
+  - 按「发布时刻 − 发布延迟」选运行，实时和补算一致；
+  - 沿太阳方向 6 个点取分层云量，基线指数 v0，多模式集合；
+  - 永久存档；`forecast issue / backfill / show / evaluate`。
+  - 一次发布约 3,100 次调用，在免费层以内。
+  - 本地实测 3 台相机：GFS 最新运行在 Single Runs 里还查不到，自动退回上一次。
+- 新增 `labeling.vlm`：
+  - 每个事件取 6 帧，按标注手册用 Claude 批处理打 0–4 级，JSON Schema 约束输出，永久存档；
+  - 定时任务要等凭据文件和虚拟环境都存在才运行。
+  - 估算每月：Opus 5.5 约 $73、Sonnet 5.5 约 $36、Haiku 5.5 约 $2（批处理价，待试跑实测）。
+- 部署：新增 `yuuyake-forecast` 和 `yuuyake-label` 两组定时单元，部署脚本和 Dashboard 登记同步更新。
+- 测试 68 个。
 
 ## 2026-12-13（续）
 

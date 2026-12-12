@@ -7,6 +7,14 @@
   collect prune      按保留策略删除过期原图（常驻服务每天自动执行）
   catalog build-jma  从气象厅重建相机目录
   catalog list       列出相机及朝向
+  forecast issue     发布一次预报（基线指数 v0）并存档
+  forecast backfill  按历史发布时刻补算预报（只用当时已可用的模式运行）
+  forecast show      查看最近一次发布的结果
+  forecast evaluate  按事件对齐预报存档与标签，比较各方法的成绩
+  label submit       把已结束、未标注的事件提交给视觉大模型打分（批处理）
+  label collect      取回已完成批次的标签
+  label daily        定时任务：先取回，再提交昨天和今天
+  label estimate     估算事件数和费用（不调用 API）
   windows            查看某天各相机的采集窗口
   status             查询运行中采集器的健康状态
 """
@@ -157,6 +165,146 @@ def cmd_catalog_list(args, settings: Settings) -> int:
     return 0
 
 
+def _forecast_api(settings: Settings, cfg):
+    from yuuyake.forecast.openmeteo import OpenMeteo
+
+    # Open-Meteo 的限额按调用计（每个坐标 1 次），由 OpenMeteo 按响应头节流；这里只限制请求间隔
+    return OpenMeteo(_client(settings, max_rps=0.5), chunk=cfg.chunk)
+
+
+def _issue_one(settings: Settings, cfg, cameras, api, issue_utc, force: bool) -> int:
+    from yuuyake.forecast.issue import archive_path, issue_forecast, write_archive
+
+    path = archive_path(settings.data_dir, issue_utc)
+    if path.exists() and not force:
+        print(f"已存在，跳过：{path}")
+        return 0
+    doc = issue_forecast(cameras, settings, cfg, api, issue_utc)
+    path = write_archive(settings.data_dir, doc)
+    failed = [m for m, meta in doc["models"].items() if meta.get("error")]
+    calls = sum(meta.get("calls") or 0 for meta in doc["models"].values())
+    print(f"{doc['issued_utc']} {doc['kind']}: {len(doc['events'])} 个事件，{calls:.0f} 次调用 → {path}")
+    for m, meta in doc["models"].items():
+        print(f"  {m:14s} run={meta.get('run_utc') or '-':20s} points={meta['points']:4d} {meta.get('error') or ''}")
+    return 1 if len(failed) == len(doc["models"]) and doc["events"] else 0
+
+
+def cmd_forecast_issue(args, settings: Settings) -> int:
+    from yuuyake.forecast.issue import (
+        estimate_calls,
+        load_forecast_config,
+        plan_targets,
+    )
+
+    cfg = load_forecast_config(args.forecast_config)
+    cameras = _cameras(settings, args.camera)
+    issue_utc = datetime.fromisoformat(args.at) if args.at else utcnow()
+    if args.dry_run:
+        targets = plan_targets(cameras, settings, issue_utc, cfg.horizon_h, cfg.distances_km)
+        est = estimate_calls(targets, cfg.models)
+        print(json.dumps({"events": len(targets), "calls_by_model": est, "calls": sum(est.values())}, indent=2))
+        return 0
+    return _issue_one(settings, cfg, cameras, _forecast_api(settings, cfg), issue_utc, args.force)
+
+
+def cmd_forecast_backfill(args, settings: Settings) -> int:
+    from yuuyake.forecast.issue import issue_times, load_forecast_config
+
+    cfg = load_forecast_config(args.forecast_config)
+    cameras = _cameras(settings, args.camera)
+    api = _forecast_api(settings, cfg)
+    day, end = _parse_date(args.start), _parse_date(args.end)
+    rc = 0
+    while day <= end:
+        for t in issue_times(day, args.times.split(",")):
+            if t > utcnow():
+                continue
+            rc |= _issue_one(settings, cfg, cameras, api, t, args.force)
+        day += timedelta(days=1)
+    print(f"本次共 {api.budget.spent:.0f} 次调用")
+    return rc
+
+
+def cmd_forecast_show(args, settings: Settings) -> int:
+    from yuuyake.forecast.issue import latest_archive, read_archive
+
+    path = latest_archive(settings.data_dir, _parse_date(args.date) if args.date else None)
+    if path is None:
+        print("还没有预报存档", file=sys.stderr)
+        return 1
+    doc = read_archive(path)
+    names = {c.id: c for c in _cameras(settings)}
+    print(f"{path.name}  发布 {doc['issued_utc']}  方法 {doc['method']}  ({doc['kind']})")
+    rows = [e for e in doc["events"] if not args.event or e["event"] == args.event]
+    rows.sort(key=lambda e: -(e["ensemble"]["glow"] or -1))
+    for e in rows[: args.top]:
+        cam = names.get(e["camera_id"])
+        ens = e["ensemble"]
+        per = " ".join(f"{m.split('_')[0]}={s['grade'] if s['grade'] is not None else '-'}" for m, s in e["scores"].items())
+        when = datetime.fromisoformat(e["event_utc"].replace("Z", "+00:00")).astimezone(JST)
+        def show(x):
+            return "-" if x is None else x
+
+        print(
+            f"{e['code']} {e['event']:7s} {when:%m-%d %H:%M}  等级 {show(ens['grade'])}"
+            f"  指数 {show(ens['glow']):>5}  离散 {show(ens['spread']):>5}"
+            f"  [{per}]  {cam.name if cam else ''}{' (' + cam.facing + ')' if cam and cam.facing else ''}"
+        )
+    print(f"来源：{doc['attribution']}")
+    return 0
+
+
+def cmd_forecast_evaluate(args, settings: Settings) -> int:
+    from yuuyake.forecast.evaluate import evaluate
+
+    print(json.dumps(evaluate(settings.data_dir, args.lead, args.label_model), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _label_days(args) -> list[str]:
+    from yuuyake.labeling.vlm import today_and_yesterday
+
+    return args.date or today_and_yesterday()
+
+
+def cmd_label_submit(args, settings: Settings, dry_run: bool = False) -> int:
+    from yuuyake.collector.store import FrameStore
+    from yuuyake.labeling import vlm
+
+    cfg = vlm.load_label_config(args.label_config)
+    store = FrameStore(settings.data_dir)
+    client = None if (dry_run or args.dry_run) else vlm.make_client()
+    summary = vlm.submit(
+        client,
+        store,
+        vlm.LabelStore(settings.data_dir),
+        _cameras(settings, args.camera),
+        _label_days(args),
+        cfg,
+        limit=args.limit,
+        dry_run=dry_run or args.dry_run,
+    )
+    store.close()
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_label_estimate(args, settings: Settings) -> int:
+    return cmd_label_submit(args, settings, dry_run=True)
+
+
+def cmd_label_collect(args, settings: Settings) -> int:
+    from yuuyake.labeling import vlm
+
+    print(json.dumps(vlm.collect(vlm.make_client(), vlm.LabelStore(settings.data_dir)), indent=2))
+    return 0
+
+
+def cmd_label_daily(args, settings: Settings) -> int:
+    rc = cmd_label_collect(args, settings)
+    return rc | cmd_label_submit(args, settings)
+
+
 def cmd_windows(args, settings: Settings) -> int:
     from yuuyake.collector.windows import windows_for
 
@@ -220,6 +368,47 @@ def build_parser() -> argparse.ArgumentParser:
     ls = cat.add_parser("list", help="列出相机")
     ls.add_argument("--facing", choices=["north", "east", "south", "west"])
     ls.set_defaults(func=cmd_catalog_list)
+
+    fc = sub.add_parser("forecast", help="预报").add_subparsers(dest="sub", required=True)
+    fi = fc.add_parser("issue", help="发布一次预报并存档")
+    fi.add_argument("--at", help="发布时刻（ISO 8601，带时区），默认现在；过去的时刻即补算")
+    fi.add_argument("--camera", action="append")
+    fi.add_argument("--force", action="store_true", help="覆盖已有存档")
+    fi.add_argument("--dry-run", action="store_true", help="只估算事件数和调用次数")
+    fi.add_argument("--forecast-config", help="默认 config/forecast.toml")
+    fi.set_defaults(func=cmd_forecast_issue)
+    fb = fc.add_parser("backfill", help="按历史发布时刻补算")
+    fb.add_argument("--start", required=True, help="YYYY-MM-DD（JST）")
+    fb.add_argument("--end", required=True, help="YYYY-MM-DD（JST），含")
+    fb.add_argument("--times", default="01:00,13:00", help="每天的名义发布时刻（JST），默认与定时任务一致")
+    fb.add_argument("--camera", action="append")
+    fb.add_argument("--force", action="store_true")
+    fb.add_argument("--forecast-config")
+    fb.set_defaults(func=cmd_forecast_backfill)
+    fs = fc.add_parser("show", help="查看最近一次发布")
+    fs.add_argument("--date", help="发布日期 YYYY-MM-DD（JST），默认最新")
+    fs.add_argument("--event", choices=["sunrise", "sunset"])
+    fs.add_argument("--top", type=int, default=20)
+    fs.set_defaults(func=cmd_forecast_show)
+    fe = fc.add_parser("evaluate", help="与标签对齐，比较各方法")
+    fe.add_argument("--lead", choices=["same-day", "day-ahead"], default="day-ahead")
+    fe.add_argument("--label-model", help="只用这个模型打的标签")
+    fe.set_defaults(func=cmd_forecast_evaluate)
+
+    lb = sub.add_parser("label", help="视觉大模型弱标签").add_subparsers(dest="sub", required=True)
+    for name, func, text in (
+        ("submit", cmd_label_submit, "提交批处理"),
+        ("estimate", cmd_label_estimate, "估算费用"),
+        ("daily", cmd_label_daily, "取回 + 提交（定时任务）"),
+    ):
+        lp = lb.add_parser(name, help=text)
+        lp.add_argument("--date", action="append", help="事件日期 YYYY-MM-DD（JST），可重复；默认昨天和今天")
+        lp.add_argument("--camera", action="append")
+        lp.add_argument("--limit", type=int, help="最多提交几个事件（试跑用）")
+        lp.add_argument("--dry-run", action="store_true", help="只统计，不调用 API")
+        lp.add_argument("--label-config", help="默认 config/labeling.toml")
+        lp.set_defaults(func=func)
+    lb.add_parser("collect", help="取回已完成的批次").set_defaults(func=cmd_label_collect)
 
     win = sub.add_parser("windows", help="查看采集窗口")
     win.add_argument("--date", help="YYYY-MM-DD（JST），默认今天")

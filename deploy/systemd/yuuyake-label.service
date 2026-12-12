@@ -1,0 +1,30 @@
+# 模板：@USER@ / @GROUP@ / @HOME@ 由 deploy/bin/deploy.sh 按部署用户渲染后安装到 /etc/systemd/system/
+[Unit]
+Description=Yuuyake 视觉大模型弱标签（取回已完成批次，提交昨天和今天未标注的事件）
+Documentation=https://github.com/Imanity/Yuuyake/blob/main/docs/OPERATIONS.md
+# 只有部署方放好凭据文件、装好 SDK 的虚拟环境之后才会运行（见 docs/OPERATIONS.md「标注」）
+ConditionPathExists=@HOME@/.config/yuuyake/label.env
+ConditionPathExists=@HOME@/apps/yuuyake/venv-label/bin/python
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@HOME@/apps/yuuyake/app
+Environment=PYTHONPATH=@HOME@/apps/yuuyake/app/src
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=YUUYAKE_DATA_DIR=@HOME@/.local/share/yuuyake
+EnvironmentFile=-@HOME@/.config/yuuyake/collector.env
+EnvironmentFile=@HOME@/.config/yuuyake/label.env
+ExecStart=@HOME@/apps/yuuyake/venv-label/bin/python -m yuuyake label daily
+TimeoutStartSec=1h
+Nice=10
+MemoryAccounting=yes
+MemoryMax=200M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=@HOME@/.local/share/yuuyake

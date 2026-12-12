@@ -29,6 +29,13 @@ class DeployFilesTest(unittest.TestCase):
         for unit in project["relatedUnits"]:
             self.assertTrue((DEPLOY / "systemd" / unit).exists(), unit)
 
+    def test_every_unit_is_installed_by_deploy(self):
+        deploy_sh = (DEPLOY / "bin" / "deploy.sh").read_text(encoding="utf-8")
+        units = re.search(r"^UNITS=\((.*)\)$", deploy_sh, re.M).group(1).split()
+        self.assertEqual(sorted(units), sorted(p.name for p in (DEPLOY / "systemd").iterdir()))
+        timers = re.search(r"^TIMERS=\((.*)\)$", deploy_sh, re.M).group(1).split()
+        self.assertEqual(sorted(timers), sorted(u for u in units if u.endswith(".timer")))
+
     def test_deploy_script_shape(self):
         text = (DEPLOY / "bin" / "deploy.sh").read_text(encoding="utf-8")
         self.assertTrue(text.startswith("#!/bin/bash\n"))

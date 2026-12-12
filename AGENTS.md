@@ -22,9 +22,13 @@ Yuuyake（夕焼け）：面向日本的朝霞 / 晚霞（火烧云）预测。�
 src/yuuyake/          Python 包（src 布局，部署时用 PYTHONPATH=src，无需安装）
   sources/            相机源适配器：URL 规则、页面解析、目录构建
   collector/          采集：窗口、常驻循环、补采、存储索引、健康检查
-  viz/ labeling/ glowindex/ forecast/   后续阶段（目前只有模块说明）
+  forecast/           预报：模式选运行规则、Open-Meteo 客户端、基线指数 v0、发布与存档、评估
+  labeling/           标注：视觉大模型弱标签（批处理）
+  viz/ glowindex/     后续阶段（目前只有模块说明）
   solar.py catalog.py httpclient.py jpeg.py settings.py timeutil.py cli.py
 config/collector.toml 采集器配置
+config/forecast.toml  预报发布配置（模式、取点距离）
+config/labeling.toml  弱标签配置（模型、思考深度、每事件帧数）
 config/cameras/       相机目录：<source>.json 由脚本生成勿手改；<source>_overrides.json 人工维护
 deploy/               systemd 单元、部署脚本、Remote Dashboard 登记片段
 tests/                unittest 测试（不访问网络）
@@ -47,6 +51,8 @@ docs/                 规划、设计、进度、运维与调研文档
 - User-Agent 默认不含个人信息；需要联系方式时由部署方在 `collector.env` 里设置。
 - 气象厅图像适用《公共データ利用規約（第1.0版）》：任何对外展示、发布的产物都要注明「出典：気象庁ホームページ」。
 - 对公众发布预报前，先确认是否需要《気象業務法》第 17 条的予報業務許可（见 roadmap 文档「法律」一节）。
+- Open-Meteo：免费层只限非商业，每天 10,000 次调用（每个坐标算 1 次）；对外展示注明「Weather data by Open-Meteo.com」。新增调用前先估算次数（`forecast issue --dry-run`），细节见 [forecast-data-sources.md](docs/research/forecast-data-sources.md)。
+- Anthropic API（标注）：会产生费用。启用、换模型、提高思考深度或扩大范围前先问项目负责人；凭据只放在 VM 的 `~/.config/yuuyake/label.env`（0600），不进仓库、不进日志。
 
 ## 数据
 

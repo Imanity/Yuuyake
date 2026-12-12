@@ -10,11 +10,13 @@
 (气象厅…)   URL/解析/目录      窗口·轮询·补采·健康检查
             └────────────────────────────────────────────────┘
                                      │
-          ┌──────────────┬───────────┼──────────────┬──────────────┐
-          ▼              ▼           ▼              ▼              ▼
-        viz/         labeling/   glowindex/      forecast/     （预报存档）
-      浏览·延时      人工/VLM 标注   逐帧 CV 指数    物理核心+标定    MSM/卫星/AOD
-      derived/viz    labels/        derived/glowindex               derived/forecast
+          ┌──────────────┬───────────┼──────────────┐
+          ▼              ▼           ▼              ▼
+        viz/         labeling/   glowindex/     forecast/ ◄── Open-Meteo（MSM / ECMWF / GFS / ICON）
+      浏览·延时      VLM 弱标签     逐帧 CV 指数    基线 v0 发布·存档·评估
+      （规划中）     labels/vlm     （规划中）      derived/forecast
+                         │                             │
+                         └──────► forecast evaluate ◄──┘   按 (camera_id, event_date, event) 对齐
 ```
 
 所有下游模块只读 `raw/` 和索引，结果写到各自目录，用 `(camera_id, ts_utc)`（帧级）或 `(camera_id, event_date, event)`（事件级）关联。这样采集器可以独立长期运行，下游可以随时重算。
@@ -34,9 +36,12 @@
 | `yuuyake.collector.store` | 落盘与 SQLite 索引 | 已实现 |
 | `yuuyake.collector.status` / `health` | 运行状态、`/health`、`/status`、`state/status.json` | 已实现 |
 | `yuuyake.collector.stats` | 数据量统计、一年占用估算 | 已实现 |
-| `yuuyake.viz` / `labeling` / `glowindex` / `forecast` | 后续阶段 | 只有模块说明 |
+| `yuuyake.forecast.models` / `openmeteo` / `geometry` | 模式元数据与选运行规则、Open-Meteo 客户端、日光路径取点 | 已实现 |
+| `yuuyake.forecast.baseline` / `issue` / `evaluate` | 基线指数 v0、一次发布与存档、与标签对齐评估 | 已实现 |
+| `yuuyake.labeling.vlm` | 视觉大模型弱标签（批处理提交、取回、永久存档） | 已实现，待启用 |
+| `yuuyake.viz` / `glowindex` | 后续阶段 | 只有模块说明 |
 
-依赖原则：采集器（`collector`、`sources` 及其用到的公共模块）**只用标准库**，部署无需安装任何包；下游模块可以引入 numpy、Pillow、PyTorch 等，但放在 optional 依赖分组里，不能被采集器导入。
+依赖原则：采集器（`collector`、`sources` 及其用到的公共模块）**只用标准库**，部署无需安装任何包；下游模块可以引入 numpy、Pillow、PyTorch 等，但放在 optional 依赖分组里，不能被采集器导入。预报模块目前也只用标准库；标注模块只在真正调用 API 时导入 `anthropic`（optional 分组 `label`），VM 上装在单独的虚拟环境里。
 
 ## 数据布局
 
@@ -46,8 +51,9 @@
 raw/<source>/<YYYYMMDD>/<code>/<YYYYMMDDHHMMSS>.jpg   原图；日期和文件名沿用上游 JST 时间戳；只保留 30 天
 index/frames.sqlite                                   帧与窗口索引（WAL 模式）；永久保留
 state/status.json                                     采集器每轮写一次的状态快照
-derived/<模块>/...                                    下游派生结果（规划中）
-labels/...                                            标注（规划中）
+derived/forecast/<JST 日期>/<发布时刻 UTC>.json.gz   每次预报发布的输入与输出；永久保留
+labels/vlm/<事件 JST 日期>.jsonl                      视觉大模型弱标签；永久保留
+labels/vlm/batches.jsonl                              批处理提交、取回的记录
 ```
 
 按日期分目录，是为了按天整目录清理和迁移；按相机查询走索引，不扫目录。
@@ -128,12 +134,70 @@ labels/...                                            标注（规划中）
 - `config/cameras/jma_volcam_overrides.json` 人工维护：目视核实的朝向和可信度、备注、`enabled` 开关。重建目录不会覆盖它。
 - 实时采集以相机页给出的图像目录为准；如果和目录不一致，记一条警告（提示需要重建目录）。
 
+## 预报
+
+### 一次发布
+
+`forecast issue` 由 `yuuyake-forecast.timer` 在每天 01:00、13:00 JST 触发，覆盖之后 24 小时内的全部日出日落事件（91 台相机 × 2 = 182 个）：
+
+1. **选运行**：每个模式按「发布时刻 − 发布延迟，向下取到起报周期」选定一次运行（`forecast/models.py`）。取不到就退回上一个周期，并在存档里记下实际用的是哪一次。
+   - 补算历史发布用同一规则，所以只用到了当时真能拿到的数据，回测是诚实的。
+   - 01:00 JST 能用上 MSM 12 UTC，13:00 JST 能用上 MSM 00 UTC。
+2. **取点**：沿事件时刻的太阳方位角，在 0、25、50、100、200、300 km 取点，按各模式格距去重（约 3,100 次调用）。
+3. **取数**：Open-Meteo Single Runs API，每个请求 100 个坐标，按响应头里的剩余额度节流。
+4. **打分**：在事件时刻对逐时云量做线性插值，用基线 v0 打分；另算多模式平均、模式间离散度和 ≥2 级的模式占比。
+5. **存档**：输入（各模式、各距离的低 / 中 / 高 / 总云量）、各模式分项、集合结果，永久保留。按 3 台相机的实测（2.2 KB）外推，全量每次约 60 KB，一年约 45 MB。
+
+### 基线指数 v0
+
+不是最终模型，是后续每一版都要超过的对照（`forecast/baseline.py`）：
+
+- **画布**：观测点和太阳方向 50 km 以内的中高云。按随机重叠合成 `1 − (1 − 中)(1 − 高)`，60% 以上记满分。
+- **光路**：100–300 km 的低云会挡住掠射的阳光，取 `1 − (0.5·最大值 + 0.5·平均值)`。
+  - 照亮 6 km 高云层的光线，在太阳方向 100 km 处约 2.4 km 高，200 km 处不到 0.5 km。所以远处只看低云。
+- **视线**：观测点头顶的低云挡住视线，取 `1 − 0.7·低云`。
+- 指数 = 画布 × 光路 × 视线，按 0.10 / 0.25 / 0.45 / 0.65 分成 0–4 级。
+- 朴素对照：只看观测点总云量，50% 最好。
+
+### 评估
+
+`forecast evaluate --lead same-day|day-ahead` 按事件把存档和标签对齐，报告各方法的 AUC（≥2 级）、Spearman、Brier。每个事件取指定时效区间里离事件最近的一次发布。口径见 PLAN「怎样算『最准』」。
+
+## 标注
+
+### 视觉大模型弱标签
+
+`label daily` 由 `yuuyake-label.timer` 在每天 23:40 JST 触发，此时当天的补采已经结束：
+
+1. **取回**：已结束的批次，逐条追加到 `labels/vlm/<日期>.jsonl`。
+2. **提交**：昨天和今天窗口已结束、还没有标签、原图还在的事件。
+   - 每个事件均匀取 6 帧，跳过画面冻结的帧；不足 3 帧的不标；
+   - 用 Message Batches API 一次提交，半价、异步。
+
+每个请求包含：
+- 相机名称、坐标、朝向（含核实可信度）、事件时刻和太阳方位；
+- 每帧的时刻、距日出日落的分钟数和太阳高度角；
+- 标注手册写在系统提示词里（`PROMPT_VERSION = glow-rubric-v1`）。
+
+输出用 JSON Schema 约束：
+- `usable`、`issues`（红外、雾、镜头水滴、过曝、天空太少、机位变动……）；
+- `grade` 0–4 和 `per_frame_grade`、`peak_frame`；
+- `colored_cloud_share`、`cloud_types`、`sun_side_visible`、`terrain_alpenglow`（山体染红不计入等级）、`confidence`、`notes`。
+
+每条标签记录模型、思考深度、提示词版本、批次号、所用帧和 token 用量。换模型或改提示词后新旧标签并存，评估时可以按模型筛选。
+
+**启用条件**：单元带 `ConditionPathExists`，只有部署方在 `~/.config/yuuyake/label.env` 放了凭据、并建好 `~/apps/yuuyake/venv-label` 之后才会运行，否则定时任务每次都跳过、不产生费用。
+
+**时限**：原图 30 天后删除，所以标注必须每天跟上。批处理结果在 Anthropic 那边保留 29 天，取回失败可以重试。
+
 ## 部署拓扑
 
 ```text
 GCP VM（e2-small，Ubuntu）
   yuuyake-collector.service   常驻采集，以部署用户运行，127.0.0.1:8790
   yuuyake-backfill.timer      每天 22:30 JST → yuuyake-backfill.service（oneshot）
+  yuuyake-forecast.timer      每天 01:00、13:00 JST → yuuyake-forecast.service（oneshot，调用 Open-Meteo）
+  yuuyake-label.timer         每天 23:40 JST → yuuyake-label.service（oneshot，凭据和虚拟环境就位才运行）
   ~/apps/yuuyake/app          运行检出（detached HEAD）
   ~/apps/yuuyake/bin/deploy.sh 部署脚本（取版本→测试→同步单元→重启→健康检查，失败回滚）
   ~/.local/share/yuuyake      数据
@@ -143,7 +207,8 @@ GCP VM（e2-small，Ubuntu）
 ## 扩展点
 
 - **新相机源**：在 `sources/` 加模块（URL 规则、列表解析、目录构建），目录文件放 `config/cameras/<source>.json`；采集循环目前直接调用 `jma_volcam.parse_listing`，接入第二个源时把「取列表」抽象成源接口（`list_frames(camera) -> [ListedFrame]`），按 `camera.source` 分派。
-- **预报存档**：建议作为独立的 `yuuyake-forecast-archive.timer`，与相机采集分开运行和监控（见 PLAN 阶段 0）。
+- **新的预报方法**：在 `forecast/` 加模块，产出同样以 `(camera_id, event_date, event)` 为键的分数；`forecast/evaluate.py` 的 `predictions()` 里登记一个方法名，就能和 v0、朴素基线在同一口径下比较。
+- **人工金标准**：写到 `labels/human/`，字段沿用 VLM 标签的 schema，`labeler` 记标注者。
 - **长期保存原图**：如果以后需要更久的原图（例如重新训练打分模型），可以在保留策略删除前把日期目录同步到对象存储，或只保留天空区域的小尺寸裁剪到 `derived/`。
 
 ## 决策记录
@@ -158,4 +223,8 @@ GCP VM（e2-small，Ubuntu）
 | 2026-12-13 | SQLite 索引 + 文件系统存图 | 单机、低写入量，SQLite 足够；图片不进数据库，便于直接浏览和外迁 |
 | 2026-12-13 | 窗口按分钟定义，日出、日落都是 −20/+15 分钟（最初是日出 −60/+40、日落 −40/+60，当天缩短） | 直观可解释；只采火烧云最集中的时段；太阳高度角逐帧记录，下游可再细分 |
 | 2026-12-13 | 原图保留 30 天，索引、派生结果、标注永久保留 | 原图占硬盘的大头；打分结果和元数据很小，永久保留不成问题。系统盘不用扩容 |
+| 2026-12-13 | 预报存档 = 按固定规则发布基线预报并存下输入输出；数据源用 Open-Meteo Single Runs API | 分层云量的历史运行可事后按起报时刻取回（2026-04 起），不必抢着存原始格点；固定的选运行规则让实时和补算一致，回测诚实。京大 MSM 存档面向教育研究机构，个人项目不用 |
+| 2026-12-13 | 先做经验公式基线 v0，再做物理光线追踪 | 先让「发布 → 存档 → 标签 → 评估」整条链路跑起来，有了对照和标签再决定物理核心的投入；瓶颈在云预报和标签，不在光学公式 |
+| 2026-12-13 | 视觉大模型弱标签用批处理、按事件 6 帧、JSON Schema 约束输出 | 半价；事件是评估单元；结构化输出免去解析失败；记录模型和提示词版本，便于并存比较 |
+| 2026-12-13 | 标注定时任务以凭据文件存在为启用条件 | 是否花钱、用哪个模型由部署方决定；代码先部署，不会意外产生费用 |
 | 2026-12-13 | 索引暂时永久保留，不精简列，也不随原图删除 | 打分阶段还没做，30 天后索引是那些日子唯一的记录（缺测、冻结）；每年 0.6 GB 可以接受。打分结果能自带这些信息后再改为随原图删除 |

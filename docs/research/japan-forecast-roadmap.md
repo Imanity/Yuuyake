@@ -12,6 +12,10 @@
 - 取数方式：
   - Open-Meteo 有 `jma_msm`，但其 JMA 气压层云量是用相对湿度（Sundqvist 方案）反推的，不是模式原生云量；
   - 原始格点：实时的需付费（気象業務支援センター）；历史的可在 DIAS / 京大生存圈 GPV 存档找。
+  - 2026-12-13 核实后的做法见 [forecast-data-sources.md](forecast-data-sources.md)：
+    - 用 Open-Meteo Single Runs API 按起报时刻取分层云量，2026-04 起可事后补取；
+    - Previous Runs API 只有总云量；
+    - 京大存档面向教育研究机构，个人项目不用。
 
 **向日葵 9 号：提升精度最大的单一来源**
 - 日本区域 2.5 分钟一帧。能做三件事：

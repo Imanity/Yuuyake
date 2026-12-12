@@ -1,0 +1,10 @@
+[Unit]
+Description=Yuuyake 弱标签（23:40 JST，当天补采之后；批次在后台完成，次日这一轮取回）
+
+[Timer]
+OnCalendar=*-*-* 23:40:00 Asia/Tokyo
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

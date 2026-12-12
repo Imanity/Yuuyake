@@ -1,14 +1,18 @@
 {
   "id": "yuuyake",
   "name": "Yuuyake",
-  "description": "朝霞晚霞预测 · 气象厅火山监视相机日出日落窗口采集（每分钟轮询，每日 22:30 JST 补采）",
+  "description": "朝霞晚霞预测 · 气象厅火山监视相机日出日落窗口采集（每分钟轮询，每日 22:30 JST 补采）· 预报发布（01:00、13:00 JST）",
   "owner": "@USER@",
   "sourcePath": "@HOME@/Projects/Yuuyake",
   "appPath": "@HOME@/apps/yuuyake/app",
   "unit": "yuuyake-collector.service",
   "relatedUnits": [
     "yuuyake-backfill.service",
-    "yuuyake-backfill.timer"
+    "yuuyake-backfill.timer",
+    "yuuyake-forecast.service",
+    "yuuyake-forecast.timer",
+    "yuuyake-label.service",
+    "yuuyake-label.timer"
   ],
   "healthUrl": "http://127.0.0.1:8790/health",
   "deployScript": "@HOME@/apps/yuuyake/bin/deploy.sh",
