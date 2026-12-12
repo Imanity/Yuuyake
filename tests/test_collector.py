@@ -286,7 +286,7 @@ class RetentionTest(TempDataMixin, unittest.TestCase):
         self.assertEqual([r[1] for r in rows], [1, 1, 0, 0, 0])  # 索引行保留，只标记
         again = self.store.purge_raw(30, today)
         self.assertEqual((again.dirs, again.rows_marked), ([], 0))
-        # 已删除的帧仍算「已知」，补采不会重新下载
+        # 已删除的帧在索引里仍算「已知」
         w = windows_for(self.cam, date(2026, 11, 10), self.settings)[1]
         self.assertEqual(self.store.known_stamps(self.cam.id, w.start_utc, w.end_utc), {"20261110163000"})
 
