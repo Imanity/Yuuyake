@@ -307,7 +307,7 @@ def cmd_label_show(args, settings: Settings) -> int:
         cam = names.get(r["camera_id"])
         lab = r["label"]
         print(
-            f"  {r['camera_id'].split('_')[-1]} {r['event']:7s} 等级 {lab['grade']}  {lab['colored_cloud_share']:>7}  "
+            f"  {r['camera_id'].split(':')[-1]} {r['event']:7s} 等级 {lab['grade']}  {lab['colored_cloud_share']:>7}  "
             f"{lab['confidence']:6s} {cam.name if cam else ''}  {lab['notes']}"
         )
     return 0
