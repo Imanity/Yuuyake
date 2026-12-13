@@ -7,8 +7,9 @@
   collect prune      按保留策略删除过期原图（常驻服务每天自动执行）
   catalog build-jma  从气象厅重建相机目录
   catalog list       列出相机及朝向
-  forecast issue     发布一次预报（基线指数 v0）并存档
-  forecast backfill  按历史发布时刻补算预报（只用当时已可用的模式运行）
+  forecast issue     发布一次推测（本站基线、Skyglow 式、sunsetglow 式 × MSM、ECMWF）并存档
+  forecast backfill  按历史发布时刻补算推测（只用当时已可用的模式运行）
+  forecast redo      方法改版后重算旧的发布（另存，原存档保留）
   forecast show      查看最近一次发布的结果
   forecast evaluate  按事件对齐预报存档与标签，比较各方法的成绩
   label run          用 Claude Code（订阅）给最近几天未标注的事件打分（定时任务）
@@ -25,7 +26,7 @@ import json
 import logging
 import os
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from yuuyake import __version__
 from yuuyake.settings import Settings, load_settings
@@ -171,39 +172,69 @@ def _forecast_api(settings: Settings, cfg):
     return OpenMeteo(_client(settings, max_rps=0.5), chunk=cfg.chunk)
 
 
-def _issue_one(settings: Settings, cfg, cameras, api, issue_utc, force: bool) -> int:
-    from yuuyake.forecast.issue import archive_path, issue_forecast, write_archive
+def _budget_ok(settings: Settings, cfg, estimate: float, now: datetime) -> tuple[bool, str]:
+    """补算和重做不能挤占当天剩下的定时发布：已用 + 本次 + 剩余定时发布 × 本次 ≤ daily_budget（UTC 日）。"""
+    from yuuyake.forecast.issue import spent_on
+
+    day = now.astimezone(timezone.utc).date()
+    spent = spent_on(settings.data_dir, day.isoformat())
+    slots = [datetime(day.year, day.month, day.day, h, tzinfo=timezone.utc) for h in (4, 16)]  # 13:00、01:00 JST
+    reserve = estimate * sum(1 for t in slots if t > now)
+    ok = spent + estimate + reserve <= cfg.daily_budget
+    msg = f"今天（UTC {day}）已用约 {spent:.0f} 次，本次约 {estimate:.0f} 次，给之后的定时发布留 {reserve:.0f} 次，上限 {cfg.daily_budget:.0f}"
+    return ok, msg
+
+
+def _report(doc: dict, path) -> None:
+    print(f"{doc['issued_utc']} {doc['kind']}: {len(doc['events'])} 个事件，{doc.get('calls', 0):.0f} 次调用 → {path}")
+    for fam, meta in doc["models"].items():
+        for feed, m in (meta.get("feeds") or {}).items():
+            outside = f" (+{m['outside']} 个在模式范围外，未请求)" if m.get("outside") else ""
+            print(
+                f"  {fam:10s} {feed:6s} {m.get('model', ''):13s} run={m.get('run_utc') or '-':20s} "
+                f"points={m.get('points', 0):5d}{outside} {m.get('error') or ''}"
+            )
+    if doc.get("aod"):
+        print(f"  aerosol           points={doc['aod'].get('points', 0):5d} {doc['aod'].get('error') or ''}")
+
+
+def _issue_one(settings: Settings, cfg, cameras, api, issue_utc, force: bool, *, scheduled: bool = False) -> int:
+    from yuuyake.forecast.issue import (
+        archive_path,
+        estimate_calls,
+        issue_forecast,
+        record_usage,
+        write_archive,
+    )
 
     path = archive_path(settings.data_dir, issue_utc)
     if path.exists() and not force:
         print(f"已存在，跳过：{path}")
         return 0
+    if not scheduled:
+        est = estimate_calls(cameras, settings, cfg, issue_utc)["calls"]
+        ok, msg = _budget_ok(settings, cfg, est, utcnow())
+        if not ok:
+            print(f"Open-Meteo 额度不够，跳过 {issue_utc:%Y-%m-%dT%H:%MZ}：{msg}", file=sys.stderr)
+            return 2
     doc = issue_forecast(cameras, settings, cfg, api, issue_utc)
     path = write_archive(settings.data_dir, doc)
+    record_usage(settings.data_dir, doc, "issue" if scheduled else "backfill")
+    _report(doc, path)
     failed = [m for m, meta in doc["models"].items() if meta.get("error")]
-    calls = sum(meta.get("calls") or 0 for meta in doc["models"].values())
-    print(f"{doc['issued_utc']} {doc['kind']}: {len(doc['events'])} 个事件，{calls:.0f} 次调用 → {path}")
-    for m, meta in doc["models"].items():
-        print(f"  {m:14s} run={meta.get('run_utc') or '-':20s} points={meta['points']:4d} {meta.get('error') or ''}")
     return 1 if len(failed) == len(doc["models"]) and doc["events"] else 0
 
 
 def cmd_forecast_issue(args, settings: Settings) -> int:
-    from yuuyake.forecast.issue import (
-        estimate_calls,
-        load_forecast_config,
-        plan_targets,
-    )
+    from yuuyake.forecast.issue import estimate_calls, load_forecast_config
 
     cfg = load_forecast_config(args.forecast_config)
     cameras = _cameras(settings, args.camera)
     issue_utc = datetime.fromisoformat(args.at) if args.at else utcnow()
     if args.dry_run:
-        targets = plan_targets(cameras, settings, issue_utc, cfg.horizon_h, cfg.distances_km)
-        est = estimate_calls(targets, cfg.models)
-        print(json.dumps({"events": len(targets), "calls_by_model": est, "calls": sum(est.values())}, indent=2))
+        print(json.dumps(estimate_calls(cameras, settings, cfg, issue_utc), indent=2))
         return 0
-    return _issue_one(settings, cfg, cameras, _forecast_api(settings, cfg), issue_utc, args.force)
+    return _issue_one(settings, cfg, cameras, _forecast_api(settings, cfg), issue_utc, args.force, scheduled=not args.at)
 
 
 def cmd_forecast_backfill(args, settings: Settings) -> int:
@@ -218,14 +249,85 @@ def cmd_forecast_backfill(args, settings: Settings) -> int:
         for t in issue_times(day, args.times.split(",")):
             if t > utcnow():
                 continue
-            rc |= _issue_one(settings, cfg, cameras, api, t, args.force)
+            r = _issue_one(settings, cfg, cameras, api, t, args.force)
+            if r == 2:
+                print(f"本次共 {api.budget.spent:.0f} 次调用；额度用完，停在这里", file=sys.stderr)
+                return 2
+            rc |= r
         day += timedelta(days=1)
     print(f"本次共 {api.budget.spent:.0f} 次调用")
     return rc
 
 
+def cmd_forecast_redo(args, settings: Settings) -> int:
+    """方法改版后重算旧的发布：发布时刻不变，另存为 .redo.json.gz，原存档保留。"""
+    from dataclasses import replace
+
+    from yuuyake.forecast.issue import (
+        archive_paths,
+        best_per_issue,
+        estimate_calls,
+        issue_forecast,
+        load_forecast_config,
+        read_archive,
+        record_usage,
+        rescore_baseline,
+        write_archive,
+    )
+    from yuuyake.forecast.methods import METHODS, versions
+
+    cfg = load_forecast_config(args.forecast_config)
+    wanted = tuple(args.methods.split(",")) if args.methods else cfg.methods
+    unknown = [m for m in wanted if m not in METHODS]
+    if unknown:
+        print(f"未知方法：{unknown}", file=sys.stderr)
+        return 2
+    lo, hi = args.since.replace("-", ""), (args.until or "9999-12-31").replace("-", "")
+    docs = best_per_issue([read_archive(p) for p in archive_paths(settings.data_dir) if lo <= p.parent.name <= hi])
+    cameras = _cameras(settings)
+    api = None
+    rc = 0
+    for doc in docs:
+        have = versions(doc)
+        todo = [m for m in wanted if have.get(m) != METHODS[m][1]]
+        if not todo:
+            continue
+        issued = datetime.fromisoformat(doc["issued_utc"].replace("Z", "+00:00"))
+        only_baseline = set(todo) <= {"yuuyake"} and all("inputs" in e for e in doc["events"]) and set(have) <= {"yuuyake"}
+        if only_baseline:
+            print(f"{doc['issued_utc']}: 用存档里的输入重算本站基线（不调用 Open-Meteo）")
+            if not args.dry_run:
+                new = rescore_baseline(doc)
+                path = write_archive(settings.data_dir, new, redo=True)
+                print(f"  → {path}")
+            continue
+        sub_cfg = replace(cfg, methods=tuple(m for m in cfg.methods if m in set(wanted) | set(have)))
+        est = estimate_calls(cameras, settings, sub_cfg, issued)["calls"]
+        ok, msg = _budget_ok(settings, cfg, est, utcnow())
+        print(f"{doc['issued_utc']}: 重做 {', '.join(sub_cfg.methods)}，约 {est:.0f} 次调用。{msg}")
+        if args.dry_run:
+            continue
+        if not ok:
+            print("  额度不够，停在这里；明天再跑同一条命令会接着做", file=sys.stderr)
+            return 2
+        api = api or _forecast_api(settings, cfg)
+        new = issue_forecast(cameras, settings, sub_cfg, api, issued)
+        new["redo_of"] = {"created_utc": doc.get("created_utc"), "kind": doc.get("kind"), "methods": have}
+        path = write_archive(settings.data_dir, new, redo=True)
+        record_usage(settings.data_dir, new, "redo")
+        _report(new, path)
+        rc |= 1 if all(m.get("error") for m in new["models"].values()) else 0
+    return rc
+
+
+def _grade_cell(values: dict, key: str) -> str:
+    v = (values.get(key) or {}).get("grade")
+    return "-" if v is None else str(v)
+
+
 def cmd_forecast_show(args, settings: Settings) -> int:
     from yuuyake.forecast.issue import latest_archive, read_archive
+    from yuuyake.forecast.methods import METHODS, flat, versions
 
     path = latest_archive(settings.data_dir, _parse_date(args.date) if args.date else None)
     if path is None:
@@ -233,23 +335,16 @@ def cmd_forecast_show(args, settings: Settings) -> int:
         return 1
     doc = read_archive(path)
     names = {c.id: c for c in _cameras(settings)}
-    print(f"{path.name}  发布 {doc['issued_utc']}  方法 {doc['method']}  ({doc['kind']})")
+    print(f"{path.name}  发布 {doc['issued_utc']}  ({doc['kind']})  " + "  ".join(f"{k}={v}" for k, v in versions(doc).items()))
     rows = [e for e in doc["events"] if not args.event or e["event"] == args.event]
-    rows.sort(key=lambda e: -(e["ensemble"]["glow"] or -1))
+    rows.sort(key=lambda e: -((flat(e).get("yuuyake.avg") or {}).get("value") or -1))
     for e in rows[: args.top]:
         cam = names.get(e["camera_id"])
-        ens = e["ensemble"]
-        per = " ".join(f"{m.split('_')[0]}={s['grade'] if s['grade'] is not None else '-'}" for m, s in e["scores"].items())
+        f = flat(e)
         when = datetime.fromisoformat(e["event_utc"].replace("Z", "+00:00")).astimezone(JST)
-
-        def show(x):
-            return "-" if x is None else x
-
-        print(
-            f"{e['code']} {e['event']:7s} {when:%m-%d %H:%M}  等级 {show(ens['grade'])}"
-            f"  指数 {show(ens['glow']):>5}  离散 {show(ens['spread']):>5}"
-            f"  [{per}]  {cam.name if cam else ''}{' (' + cam.facing + ')' if cam and cam.facing else ''}"
-        )
+        cells = "  ".join(f"{m[:4]} {_grade_cell(f, m + '.jma_msm')}/{_grade_cell(f, m + '.ecmwf_ifs')}" for m in METHODS)
+        print(f"{e['code']} {e['event']:7s} {when:%m-%d %H:%M}  {cells}  {cam.name if cam else ''}")
+    print("每格是 MSM/ECMWF 的等级（0–4）")
     print(f"来源：{doc['attribution']}")
     return 0
 
@@ -410,6 +505,13 @@ def build_parser() -> argparse.ArgumentParser:
     fb.add_argument("--force", action="store_true")
     fb.add_argument("--forecast-config")
     fb.set_defaults(func=cmd_forecast_backfill)
+    fr = fc.add_parser("redo", help="方法改版后重算旧的发布（另存为 .redo.json.gz，原存档保留）")
+    fr.add_argument("--since", required=True, help="发布日期 YYYY-MM-DD（JST）起")
+    fr.add_argument("--until", help="发布日期 YYYY-MM-DD（JST）止，含；默认到最新")
+    fr.add_argument("--methods", help="只重算这些方法，逗号分隔；默认 config/forecast.toml 里的全部")
+    fr.add_argument("--dry-run", action="store_true", help="只列出要做什么和估算调用量")
+    fr.add_argument("--forecast-config")
+    fr.set_defaults(func=cmd_forecast_redo)
     fs = fc.add_parser("show", help="查看最近一次发布")
     fs.add_argument("--date", help="发布日期 YYYY-MM-DD（JST），默认最新")
     fs.add_argument("--event", choices=["sunrise", "sunset"])

@@ -1,11 +1,12 @@
 // 看板：准确度、每日 Claude 额度、数据健康、Claude 与人工的一致度、相机质量、方法版本。
-import { columns, hbars } from "./charts.js";
+import { columns } from "./charts.js";
 import {
   FACING,
   ISSUE_NAMES,
   LEAD_NAMES,
   api,
   clear,
+  comboTable,
   dayLabel,
   el,
   errorBox,
@@ -39,9 +40,32 @@ export async function mount(root, params, nav) {
 
   function accuracyCard() {
     const acc = board.accuracy[state.lead];
+    const meta = board.method_meta;
+    const byKey = new Map(acc.methods.map((m) => [m.key, m]));
     const scored = acc.methods.filter((m) => !m.placeholder && m.mae !== undefined);
     const worst = Math.max(2, ...scored.map((m) => m.mae));
     const best = scored.length ? scored.reduce((a, b) => (b.mae < a.mae ? b : a)) : null;
+    const tip = (m) =>
+      el(
+        "div",
+        el("b", m.name),
+        el("br"),
+        m.mae === undefined
+          ? "还没有可比较的事件"
+          : [`平均差 ${m.mae.toFixed(2)} 级 · ${m.n} 个事件`, el("br"), `整体${m.bias > 0 ? "偏高" : m.bias < 0 ? "偏低" : "不偏"} ${Math.abs(m.bias).toFixed(2)} 级`],
+      );
+    const cell = (key) => {
+      const m = byKey.get(key);
+      if (!m || m.mae === undefined) return el("span.muted", "—");
+      const node = el(
+        "span.row",
+        { style: { gap: "6px", flexWrap: "nowrap" } },
+        el("span.inbar.track", { "aria-hidden": "true" }, el("i", { style: { width: `${Math.round((m.mae / worst) * 100)}%`, opacity: acc.enough ? 1 : 0.5 } })),
+        best && m.key === best.key ? el("b", m.mae.toFixed(2)) : m.mae.toFixed(2),
+      );
+      return hoverTip(node, () => tip(m));
+    };
+    const naive = byKey.get(meta.naive.key);
     return el(
       "section.card.wide",
       el(
@@ -65,27 +89,13 @@ export async function mount(root, params, nav) {
             el("b", "样本还不够。"),
             `现在有 ${acc.n} 个事件同时有推测和实况，至少要 ${board.min_samples} 个才好比较；下面的数字只是先看看。`,
           ),
-      el("p.small.muted", "「平均差」是推测等级和实况等级相差多少级（0–4 级制），越小越好。"),
-      hbars(
-        acc.methods.map((m) =>
-          m.placeholder
-            ? { label: m.name, value: null, text: "待上线", tip: el("div", el("b", m.name), el("br"), "用实况打分校准后的推测，数据攒够后上线") }
-            : {
-                label: m.name,
-                value: m.mae === undefined ? null : m.mae / worst,
-                text: m.mae === undefined ? "—" : m.mae.toFixed(2),
-                muted: !acc.enough,
-                tip: () =>
-                  el(
-                    "div",
-                    el("b", m.name),
-                    el("br"),
-                    m.mae === undefined
-                      ? "还没有可比较的事件"
-                      : [`平均差 ${m.mae.toFixed(2)} 级 · ${m.n} 个事件`, el("br"), `整体${m.bias > 0 ? "偏高" : m.bias < 0 ? "偏低" : "不偏"} ${Math.abs(m.bias).toFixed(2)} 级`],
-                  ),
-              },
-        ),
+      el("p.small.muted", "每格是推测等级和实况等级平均相差多少级（0–4 级制），越小越好，条越短越好；粗体是目前最好的。"),
+      comboTable(meta, cell, { label: "各推测与实况的平均差" }),
+      el(
+        "p.small.muted",
+        "对照组「只看云量」：",
+        naive && naive.mae !== undefined ? `${naive.mae.toFixed(2)} 级（${naive.n} 个事件）` : "—",
+        " · 标定模型：待上线（实况攒够后用它校准）。",
       ),
       el(
         "details",
@@ -124,7 +134,10 @@ export async function mount(root, params, nav) {
             ),
           ),
         ),
-        el("p.small.muted", "「两模式平均」是气象厅 MSM 和 ECMWF 两套数值模式各自算出的指数取平均；「只看云量」是只看总云量的对照组。实况以人工打分优先，其次是 Claude 打分；看不清的事件和关掉的相机不计入。"),
+        el(
+          "p.small.muted",
+          "三种方法：本站基线、按 Skyglow 和 sunsetglow 两个开源项目的方法在本站重写的对照组；各自用气象厅 MSM 和 ECMWF 两个气象模型各算一次，「两模式平均」是两者的指数取平均。三种方法的指数刻度不同，偏差和平均差按换算后的 0–4 级算，AUC 和排序相关只看各自指数的排序。实况以人工打分优先，其次是 Claude 打分；看不清的事件和关掉的相机不计入。",
+        ),
       ),
     );
   }
@@ -396,11 +409,16 @@ export async function mount(root, params, nav) {
       board.methods.length
         ? el(
             "table",
-            el("thead", el("tr", el("th", "版本"), el("th", "使用时间"), el("th.num", "发布次数"))),
-            el("tbody", board.methods.map((m) => el("tr", el("td", m.method), el("td", `${jstDayTime(m.first_utc)} 起`), el("td.num", m.issues)))),
+            el("thead", el("tr", el("th", "方法"), el("th", "版本"), el("th", "使用时间"), el("th.num", "发布次数"))),
+            el("tbody", board.methods.map((m) => el("tr", el("td", m.name), el("td.small", m.method), el("td", `${jstDayTime(m.first_utc)} 起`), el("td.num", m.issues)))),
           )
         : el("p.muted", "还没有发布过推测。"),
-      el("p.small.muted", "baseline-v0：只用分层云量的经验公式，作为后面所有方法要超过的基线。"),
+      el(
+        "p.small.muted",
+        "本站基线 baseline-v1 起把满天阴云和远处的中高云也算作挡光（v0 会把阴天误判成好天）。Skyglow 式、sunsetglow 式是按两个开源项目的方法在本站重写的对照组，说明见",
+        el("a", { href: "#/about" }, "说明页"),
+        "。重算过的旧发布按重算后的版本计。",
+      ),
       el("div", { style: { display: "grid", gap: "6px", marginTop: "8px" } }, placeholder("标定模型", "用实况打分校准基线，数据攒够后训练"), placeholder("历史回算", "新方法上线前，先在过去的事件上回算比较"), placeholder("全国网格", "之后从 91 处相机扩展到全国")),
       el("p.small.muted", `看板数据生成于 ${jstDayTime(board.generated_utc)}，每分钟最多刷新一次。`),
     );

@@ -158,6 +158,69 @@ export function seg(options, value, onPick, label) {
   );
 }
 
+// ---- 方法 × 气象模型 -----------------------------------------------------------
+// 键是「方法.模型」：yuuyake.jma_msm、skyglow.avg……；清单（名字、默认）由接口里的 methods 给出。
+
+export function validCombo(meta, key) {
+  if (!meta || !key) return false;
+  const [m, x] = key.split(".");
+  return meta.methods.some((k) => k.key === m) && meta.models.some((k) => k.key === x);
+}
+
+export function comboName(meta, key, { short = false } = {}) {
+  if (key === meta.naive?.key) return meta.naive.name;
+  if (key === meta.calibrated?.key) return meta.calibrated.name;
+  const [m, x] = key.split(".");
+  const mm = meta.methods.find((k) => k.key === m);
+  const xx = meta.models.find((k) => k.key === x);
+  return `${mm?.name ?? m}${short ? " " : " · "}${xx?.name ?? x}`;
+}
+
+/** 两排分段按钮：方法、气象模型。 */
+export function comboPicker(meta, key, onPick) {
+  const [method, model] = key.split(".");
+  return el(
+    "div.combo",
+    el("div.row", el("span.small.muted", "方法"), seg(meta.methods.map((m) => [m.key, m.name]), method, (m) => onPick(`${m}.${model}`), "推测方法")),
+    el("div.row", el("span.small.muted", "模型"), seg(meta.models.map((m) => [m.key, m.name]), model, (x) => onPick(`${method}.${x}`), "气象模型")),
+  );
+}
+
+/** 行是方法、列是气象模型的小表；cell(key) 给格子内容，点格子可以切换当前组合。 */
+/** 表里的组合（方法 × 气象模型，含两模式平均），不含云量对照等额外项。 */
+export function comboKeys(meta) {
+  return meta.methods.flatMap((m) => meta.models.map((x) => `${m.key}.${x.key}`));
+}
+
+export function comboTable(meta, cell, { selected = null, onPick = null, label = "三种方法 × 两个气象模型" } = {}) {
+  return el(
+    "div.tablewrap",
+    el(
+      "table.combo-table",
+      { "aria-label": label },
+      el("thead", el("tr", el("th", "方法"), meta.models.map((x) => el("th", x.name)))),
+      el(
+        "tbody",
+        meta.methods.map((m) =>
+          el(
+            "tr",
+            el("td", m.name),
+            meta.models.map((x) => {
+              const key = `${m.key}.${x.key}`;
+              const pick = onPick ? () => onPick(key) : null;
+              return el(
+                "td" + (key === selected ? ".sel" : "") + (pick ? ".pick" : ""),
+                { tabindex: pick ? 0 : null, title: pick ? `切换到 ${comboName(meta, key)}` : null, onclick: pick, onkeydown: pick ? (e) => e.key === "Enter" && pick() : null },
+                cell(key),
+              );
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 export function placeholder(title, text) {
   return el("div.placeholder", el("b", title), " · ", text);
 }

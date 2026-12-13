@@ -1,5 +1,6 @@
 // 回顾页：选一个日出 / 日落，地图上看各相机的实况（Claude 或人工打分）、当时的推测或误差；
 // 点一台相机，回放那次的画面，看 Claude 的打分、各方法的推测和误差，以及这台相机近 30 天的记录。
+// 推测和误差可以按「方法 × 气象模型」切换，也可以把六种放在一张表里比。
 import { cameraLayer, createMap, gradeLine, mapTooltip } from "./map.js";
 import {
   CONFIDENCE,
@@ -12,6 +13,9 @@ import {
   LEAD_NAMES,
   api,
   clear,
+  comboName,
+  comboPicker,
+  comboTable,
   dayLabel,
   el,
   errBadge,
@@ -30,6 +34,7 @@ import {
   minutesLabel,
   post,
   seg,
+  validCombo,
 } from "./ui.js";
 
 const MODES = [
@@ -53,7 +58,8 @@ export async function mount(root, params, nav) {
     return { unmount: () => map.remove() };
   }
   const camById = new Map(cameras.map((c) => [c.id, c]));
-  const state = { date: null, event: null, camera: null, mode: "truth", showAll: false, review: null, detail: null, history: null, player: null };
+  const state = { date: null, event: null, camera: null, mode: "truth", combo: null, guessLead: null, showAll: false, review: null, detail: null, history: null, player: null };
+  const meta = () => state.review?.methods;
   let token = 0;
 
   const layer = cameraLayer(map, cameras, {
@@ -63,7 +69,7 @@ export async function mount(root, params, nav) {
       if (!r) return mapTooltip(cam, "没有数据");
       const t = r.truth;
       const g = guessOf(r);
-      const lines = [t.usable === false ? "实况：画面看不清" : gradeLine(t.grade, "实况 "), g ? gradeLine(g.grade, "推测 ") : "没有推测"];
+      const lines = [t.usable === false ? "实况：画面看不清" : gradeLine(t.grade, "实况 "), g ? gradeLine(g.grade, `${comboName(meta(), state.combo, { short: true })} `) : "没有推测"];
       if (g?.error !== null && g?.error !== undefined) lines.push(`误差 ${g.error > 0 ? "+" : ""}${g.error}`);
       return mapTooltip(cam, lines.join(" · "));
     },
@@ -81,8 +87,9 @@ export async function mount(root, params, nav) {
   }
 
   function go(change, push = false) {
-    const next = { date: state.date, event: state.event, camera: state.camera, mode: state.mode, ...change };
-    nav.set({ date: next.date, event: next.event, camera: next.camera || undefined, mode: next.mode === "truth" ? undefined : next.mode }, { push });
+    const next = { date: state.date, event: state.event, camera: state.camera, mode: state.mode, m: state.combo, ...change };
+    const m = next.m && meta() && next.m !== meta().default ? next.m : undefined;
+    nav.set({ date: next.date, event: next.event, camera: next.camera || undefined, mode: next.mode === "truth" ? undefined : next.mode, m }, { push });
     apply(next);
   }
 
@@ -103,6 +110,8 @@ export async function mount(root, params, nav) {
         if (my !== token) return;
         state.review = { ...r, byCam: new Map(r.cameras.map((c) => [c.camera_id, c])) };
       }
+      state.combo = validCombo(meta(), p.m) ? p.m : meta().default;
+      if (eventChanged || cameraChanged) state.guessLead = null;
       if (camera && (eventChanged || cameraChanged || !state.detail)) {
         state.player?.stop();
         const [detail, history] = await Promise.all([
@@ -126,9 +135,10 @@ export async function mount(root, params, nav) {
     render();
   }
 
-  function guessOf(r) {
+  /** 所选组合的推测（优先前一天的）。 */
+  function guessOf(r, key = state.combo) {
     const g = r.guess?.["day-ahead"] || r.guess?.["same-day"];
-    return g ? g.methods.ensemble : null;
+    return g ? g.methods[key] ?? null : null;
   }
 
   function paintMap() {
@@ -186,6 +196,7 @@ export async function mount(root, params, nav) {
         ),
       ),
       el("div.row", el("span.small.muted", "地图显示"), seg(MODES, state.mode, (m) => go({ mode: m }), "地图显示")),
+      state.mode === "truth" ? null : comboPicker(meta(), state.combo, (key) => go({ m: key })),
       state.mode === "error" ? errLegend({ forMap: true }) : gradeLegend({ forMap: true, extra: el("span", "· 虚线圈 = 看不清") }),
     );
   }
@@ -212,12 +223,13 @@ export async function mount(root, params, nav) {
               el("p.small", `有画面 ${withFrames} 台 · 已打分 ${labeled} 台${unusable ? ` · 其中看不清 ${unusable} 台` : ""}`),
               labeled ? el("div.row", counts.map((n, g) => (n ? el("span.row", { style: { gap: "4px" } }, gradeBadge(g, { label: false }), el("span.small", `${GRADE_NAMES[g]} ${n} 台`)) : null))) : null,
               mae !== null
-                ? el("p.small", "推测与实况平均差 ", el("b", `${mae.toFixed(1)} 级`), `（${errs.length} 台，优先比前一天的推测）`)
+                ? el("p.small", `「${comboName(meta(), state.combo)}」与实况平均差 `, el("b", `${mae.toFixed(1)} 级`), `（${errs.length} 台，优先比前一天的推测）`)
                 : el("p.small.muted", "这次还没有能对比的推测和实况。"),
             ]
           : el("p.muted", "这次没有采集到画面，也没有打分。"),
         labeled === 0 && withFrames ? el("p.small.muted", "Claude 每天 23:40（日本时间）给当天采集的画面打分，打分后这里会显示实况。") : null,
       ),
+      compareSection(rows),
       el(
         "section",
         el("h3", "各相机"),
@@ -225,7 +237,7 @@ export async function mount(root, params, nav) {
           "div.tablewrap",
           el(
             "table",
-            el("thead", el("tr", el("th", "相机"), el("th", "实况"), el("th", "推测"), el("th.num", "误差"))),
+            el("thead", el("tr", el("th", "相机"), el("th", "实况"), el("th", { title: comboName(meta(), state.combo) }, "推测"), el("th.num", "误差"))),
             el(
               "tbody",
               shown.map(({ r, cam, g }) =>
@@ -243,6 +255,31 @@ export async function mount(root, params, nav) {
         ),
         rows.length > TOP_N ? el("button.btn.link", { type: "button", onclick: () => ((state.showAll = !state.showAll), render()) }, state.showAll ? "收起" : `显示全部 ${rows.length} 台`) : null,
       ),
+    );
+  }
+
+  /** 六种推测这次各差多少：每格是各相机误差绝对值的平均，点格子切换地图和表格用的组合。 */
+  function compareSection(rows) {
+    const m = meta();
+    const stats = (key) => {
+      const errs = rows.map((x) => guessOf(x.r, key)?.error).filter((e) => e !== null && e !== undefined);
+      return errs.length ? { mae: errs.reduce((a, e) => a + Math.abs(e), 0) / errs.length, bias: errs.reduce((a, e) => a + e, 0) / errs.length, n: errs.length } : null;
+    };
+    const keys = m.methods.flatMap((x) => m.models.map((y) => `${x.key}.${y.key}`));
+    const all = Object.fromEntries([...keys, m.naive.key].map((k) => [k, stats(k)]));
+    if (!Object.values(all).some(Boolean)) return null;
+    const best = Math.min(...keys.map((k) => all[k]?.mae ?? Infinity));
+    const cell = (key) => {
+      const x = all[key];
+      if (!x) return el("span.muted", "—");
+      const bias = x.bias > 0.05 ? "偏高" : x.bias < -0.05 ? "偏低" : "不偏";
+      return el("span", { title: `${comboName(m, key)}：平均差 ${x.mae.toFixed(2)} 级，整体${bias}（${x.n} 台）` }, x.mae === best ? el("b", x.mae.toFixed(1)) : x.mae.toFixed(1));
+    };
+    return el(
+      "section",
+      el("h3", "六种推测，这次谁更准"),
+      comboTable(m, cell, { selected: state.mode === "truth" ? null : state.combo, onPick: (key) => go({ m: key, mode: state.mode === "truth" ? "error" : state.mode }), label: "各推测与实况的平均差" }),
+      el("p.small.muted", `每格是推测和实况平均差几级，越小越好；粗体最好。只看云量的对照组：${all[m.naive.key] ? all[m.naive.key].mae.toFixed(1) + " 级" : "—"}。点格子在地图上看它的误差。单次事件样本很少，长期比较看`, el("a", { href: "#/board" }, "看板"), "。"),
     );
   }
 
@@ -422,7 +459,7 @@ export async function mount(root, params, nav) {
         state.detail = null;
         state.review = null;
         state.history = null;
-        await apply({ date: state.date, event: state.event, camera: state.camera, mode: state.mode });
+        await apply({ date: state.date, event: state.event, camera: state.camera, mode: state.mode, m: state.combo });
       } catch (err) {
         if (err.status === 401) auth.loggedOut();
         msg.textContent = err.message;
@@ -450,50 +487,43 @@ export async function mount(root, params, nav) {
 
   function guessSection(d) {
     const g = d.guess;
-    const leads = ["day-ahead", "same-day"];
-    const has = leads.some((l) => g[l]);
+    const m = d.methods;
+    const leads = ["day-ahead", "same-day"].filter((l) => g[l]);
     const truth = d.truth.grade;
+    if (!leads.length) return el("section", el("h3", "当时的推测"), el("p.small.muted", "这次没有推测（推测从 2026-12-12 开始发布）。"));
+    const lead = leads.includes(state.guessLead) ? state.guessLead : leads[0];
+    const cur = g[lead];
+    const cell = (key) => {
+      const v = cur.methods[key];
+      if (!v) return el("span.muted", "—");
+      return el("span.row", gradeBadge(v.grade, { label: false }), truth !== null && v.grade !== null ? errBadge(v.error) : null);
+    };
+    const naive = cur.methods[m.naive.key];
     return el(
       "section",
       el("h3", "当时的推测"),
-      has
-        ? [
+      el(
+        "div.row",
+        seg(leads.map((l) => [l, LEAD_NAMES[l]]), lead, (l) => ((state.guessLead = l), render()), "提前量"),
+        el("span.small.muted", `${jstDayTime(cur.issued_utc)} 发布，提前 ${Math.round(cur.lead_h)} 小时${cur.kind === "backfill" ? "（事后补算）" : ""}`),
+      ),
+      comboTable(m, cell, { selected: state.combo, onPick: (key) => go({ m: key }) }),
+      el(
+        "p.small.muted",
+        `只看云量（对照）：${naive?.grade ?? "—"} 级${naive && truth !== null && naive.grade !== null ? `，误差 ${naive.error > 0 ? "+" : ""}${naive.error}` : ""} · 标定模型：待上线。`,
+        truth === null ? "还没有实况，误差待打分后显示。" : `实况 ${truth} 级；误差 = 推测 − 实况，正数表示推测偏高。`,
+      ),
+      d.guesses.length > 2
+        ? el(
+            "details",
+            el("summary.small", `全部 ${d.guesses.length} 次推测（${comboName(m, state.combo)}）`),
             el(
-              "div.tablewrap",
-              el(
-                "table",
-                el("thead", el("tr", el("th", "方法"), leads.map((l) => el("th", LEAD_NAMES[l], g[l] ? el("div.small.muted", { style: { fontWeight: 400 } }, `提前 ${Math.round(g[l].lead_h)} 小时`) : null)))),
-                el(
-                  "tbody",
-                  d.methods.map(([key, name]) =>
-                    el(
-                      "tr",
-                      el("td", name),
-                      leads.map((l) => {
-                        const m = g[l]?.methods?.[key];
-                        if (key === "calibrated") return el("td.small.muted", "待上线");
-                        if (!m) return el("td", "—");
-                        return el("td", el("span.row", { style: { gap: "6px" } }, gradeBadge(m.grade, { label: false }), truth !== null ? errBadge(m.error) : null));
-                      }),
-                    ),
-                  ),
-                ),
-              ),
+              "table",
+              el("thead", el("tr", el("th", "发布"), el("th.num", "提前"), el("th", "等级"))),
+              el("tbody", d.guesses.map((x) => el("tr", el("td", jstDayTime(x.issued_utc)), el("td.num", `${Math.round(x.lead_h)} 小时`), el("td", gradeBadge(x.methods[state.combo]?.grade, { label: false }))))),
             ),
-            el("p.small.muted", truth === null ? "还没有实况，误差待打分后显示。" : `实况 ${truth} 级。误差 = 推测 − 实况，正数表示推测偏高。`),
-            d.guesses.length > 2
-              ? el(
-                  "details",
-                  el("summary.small", `全部 ${d.guesses.length} 次推测`),
-                  el(
-                    "table",
-                    el("thead", el("tr", el("th", "发布"), el("th.num", "提前"), el("th", "两模式平均"))),
-                    el("tbody", d.guesses.map((x) => el("tr", el("td", jstDayTime(x.issued_utc)), el("td.num", `${Math.round(x.lead_h)} 小时`), el("td", gradeBadge(x.methods.ensemble?.grade, { label: false }))))),
-                  ),
-                )
-              : null,
-          ]
-        : el("p.small.muted", "这次没有推测（推测从 2026-12-12 开始发布）。"),
+          )
+        : null,
     );
   }
 
@@ -533,7 +563,7 @@ export async function mount(root, params, nav) {
               : [
                   x.truth.usable === false ? "实况：看不清" : `实况：${grade ?? "未打分"}${grade !== null && grade !== undefined ? " 级" : ""}`,
                   el("br"),
-                  `推测：${x.guess_grade ?? "—"}${x.guess_grade !== null && x.guess_grade !== undefined ? " 级" : ""}`,
+                  `本站基线推测：${x.guess_grade ?? "—"}${x.guess_grade !== null && x.guess_grade !== undefined ? " 级" : ""}`,
                   x.error !== null && x.error !== undefined ? ` · 误差 ${x.error > 0 ? "+" : ""}${x.error}` : "",
                   el("br"),
                   `画面 ${x.frames} 张${x.frames && !x.frames_kept ? "（已删除）" : ""}`,
@@ -554,7 +584,7 @@ export async function mount(root, params, nav) {
         "p.small.muted",
         `有打分 ${labeled.length} 次`,
         labeled.length ? ` · 2 级以上 ${labeled.filter((e) => e.truth.grade >= 2).length} 次` : "",
-        errs.length ? ` · 推测平均差 ${(errs.reduce((a, e) => a + Math.abs(e), 0) / errs.length).toFixed(1)} 级` : "",
+        errs.length ? ` · 本站基线推测平均差 ${(errs.reduce((a, e) => a + Math.abs(e), 0) / errs.length).toFixed(1)} 级` : "",
         "。点格子切换。",
       ),
       nav.auth.loggedIn ? flagControl(cam) : null,

@@ -19,7 +19,13 @@ from datetime import datetime, timedelta, timezone
 log = logging.getLogger(__name__)
 
 SINGLE_RUNS_URL = "https://single-runs-api.open-meteo.com/v1/forecast"
+AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 VARIABLES = ("cloud_cover", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high")
+
+
+def call_weight(n_variables: int) -> float:
+    """每个坐标的计费：变量不超过 10 个算 1 次，超过按比例（15 个算 1.5 次）。"""
+    return max(1.0, n_variables / 10.0)
 
 
 class OpenMeteoError(Exception):
@@ -81,10 +87,39 @@ def _float(text) -> float | None:
         return None
 
 
+@dataclass
+class SeriesData:
+    """非单次运行的逐时数据（例如 CAMS 气溶胶），values[var][point] 与 times 对齐。"""
+
+    times: list[datetime]
+    values: dict[str, list[list[float | None]]]
+    calls: float = 0.0
+
+    def at(self, var: str, point: int, when: datetime) -> float | None:
+        series = self.values[var][point]
+        offset = (when - self.times[0]).total_seconds() / 3600.0
+        i = int(offset // 1)
+        if i < 0 or i + 1 >= len(series):
+            return None
+        a, b = series[i], series[i + 1]
+        if a is None or b is None:
+            return a if b is None else b
+        return a + (b - a) * (offset - i)
+
+
 class OpenMeteo:
-    def __init__(self, client, *, url: str = SINGLE_RUNS_URL, chunk: int = 100, budget: Budget | None = None):
+    def __init__(
+        self,
+        client,
+        *,
+        url: str = SINGLE_RUNS_URL,
+        air_quality_url: str = AIR_QUALITY_URL,
+        chunk: int = 100,
+        budget: Budget | None = None,
+    ):
         self.client = client
         self.url = url
+        self.air_quality_url = air_quality_url
         self.chunk = chunk
         self.budget = budget or Budget()
 
@@ -112,7 +147,7 @@ class OpenMeteo:
                 "timezone": "GMT",
             }
             url = f"{self.url}?{urllib.parse.urlencode(query, safe=',:')}"
-            docs, cost = self._get(url, len(part))
+            docs, cost = self._get(url, len(part) * call_weight(len(variables)))
             calls += cost
             if len(docs) != len(part):
                 raise OpenMeteoError(f"{model} {run_utc:%Y-%m-%dT%HZ}: expected {len(part)} locations, got {len(docs)}")
@@ -126,15 +161,49 @@ class OpenMeteo:
                     values[v].append((series + [None] * hours)[:hours])
         return RunData(model, run_utc, times, values, calls)
 
-    def _get(self, url: str, n_points: int) -> tuple[list[dict], float]:
+    def air_quality(self, points: list[tuple[float, float]], start: datetime, end: datetime, variable: str = "aerosol_optical_depth") -> SeriesData:
+        """CAMS 的逐时气溶胶光学厚度。不是单次运行：补算时拿到的是后来的分析和预报，影响很小，存档里注明。"""
+        start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+        times: list[datetime] = []
+        values: dict[str, list[list[float | None]]] = {variable: []}
+        calls = 0.0
+        for begin in range(0, len(points), self.chunk):
+            part = points[begin : begin + self.chunk]
+            query = {
+                "latitude": ",".join(f"{lat:.4f}" for lat, _ in part),
+                "longitude": ",".join(f"{lon:.4f}" for _, lon in part),
+                "hourly": variable,
+                "start_date": start.date().isoformat(),
+                "end_date": end.date().isoformat(),
+                "timezone": "GMT",
+            }
+            docs, cost = self._get(f"{self.air_quality_url}?{urllib.parse.urlencode(query, safe=',:')}", len(part))
+            calls += cost
+            if len(docs) != len(part):
+                raise OpenMeteoError(f"air quality: expected {len(part)} locations, got {len(docs)}")
+            for doc in docs:
+                hourly = doc.get("hourly") or {}
+                got = [datetime.fromisoformat(t).replace(tzinfo=timezone.utc) for t in hourly.get("time", [])]
+                if not times:
+                    times = got
+                series = list(hourly.get(variable) or [])
+                values[variable].append((series + [None] * len(times))[: len(times)])
+        return SeriesData(times, values, calls)
+
+    def _get(self, url: str, cost_estimate: float) -> tuple[list[dict], float]:
         for attempt in range(4):
-            self.budget.before(n_points)
+            self.budget.before(cost_estimate)
             resp = self.client.get(url)
             cost = self.budget.after(resp.headers)
-            if resp.status == 429 and attempt < 3:
-                log.warning("open-meteo: 429, waiting for the rate-limit window")
-                self.budget.remaining = 0.0
-                continue
+            if resp.status == 429:
+                reason = _reason(resp)
+                if "hour" in reason.lower() or "daily" in reason.lower():
+                    # 每小时、每天的额度等不起：直接报错，交给调用方决定
+                    raise OpenMeteoError(f"HTTP 429: {reason}")
+                if attempt < 3:
+                    log.warning("open-meteo: 429, waiting for the rate-limit window")
+                    self.budget.remaining = 0.0
+                    continue
             try:
                 doc = json.loads(resp.text())
             except json.JSONDecodeError as exc:
@@ -144,3 +213,11 @@ class OpenMeteo:
                 raise OpenMeteoError(f"HTTP {resp.status}: {reason or 'error'}")
             return (doc if isinstance(doc, list) else [doc]), cost
         raise OpenMeteoError("rate limited after retries")
+
+
+def _reason(resp) -> str:
+    try:
+        doc = json.loads(resp.text())
+    except (json.JSONDecodeError, ValueError):
+        return ""
+    return str(doc.get("reason") or "") if isinstance(doc, dict) else ""

@@ -157,6 +157,12 @@ th { color: var(--muted); font-weight: 600; font-size: 0.8rem; white-space: nowr
 th.sortable { cursor: pointer; }
 th.sortable:hover { color: var(--text); }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.combo { display: grid; gap: 6px; }
+.combo .row > .small { min-width: 2.5em; }
+.combo-table td.pick { cursor: pointer; border-radius: 6px; }
+.combo-table td.pick:hover { background: var(--surface-2); }
+.combo-table td.sel { background: var(--surface-2); outline: 2px solid var(--text); outline-offset: -2px; }
+.combo-table td .row { gap: 6px; flex-wrap: nowrap; }
 tr.dim td { color: var(--muted); }
 .tablewrap { overflow-x: auto; }
 .inbar { display: inline-block; height: 8px; border-radius: 4px; background: var(--bar); vertical-align: middle; }
@@ -217,3 +223,4 @@ input[type="password"], input[type="text"], input[type="search"], textarea { fon
   .board { grid-template-columns: 1fr; padding: 10px; }
   .hbar { grid-template-columns: 96px minmax(0, 1fr) 48px; }
 }
+.combo-table .inbar.track { width: 48px; }

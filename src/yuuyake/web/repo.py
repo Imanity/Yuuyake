@@ -1,7 +1,9 @@
 """网页的数据层：只读地汇总索引、推测存档和标签，按事件 ``(camera_id, event_date, event)`` 对齐。
 
 - 索引用只读连接（``mode=ro``），不会和采集器的写入冲突；
-- 推测存档和标签按文件修改时间增量缓存：新文件才解析，解压过的存档只留页面要用的字段（不留云量输入）；
+- 推测存档和标签按文件修改时间增量缓存：新文件才解析，解压过的存档只留每个「方法.模型」的指数和等级；
+  同一发布时刻有原始和重做两份存档时只用一份（与 forecast evaluate 同一口径）；
+  推测页要的分项（画布、缝隙……）只从最新一次发布里现读；
 - 「实况」以人工打分优先，没有时用 Claude 打分；``usable`` 为假（看不清）时没有实况。
 """
 
@@ -16,23 +18,48 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from yuuyake.catalog import Camera
-from yuuyake.forecast.baseline import grade_of
 from yuuyake.forecast.evaluate import LEADS, auc, spearman
-from yuuyake.forecast.issue import issue_times, read_archive
+from yuuyake.forecast.issue import archive_rank, issue_times, read_archive
+from yuuyake.forecast.methods import AVG, flat, versions
+from yuuyake.forecast.methods import METHODS as METHOD_REGISTRY
 from yuuyake.settings import Settings
 from yuuyake.timeutil import JST, iso_utc, parse_iso_utc, utcnow
 
 EVENTS = ("sunrise", "sunset")
 ISSUE_TIMES_JST = ["01:00", "13:00"]
 MIN_SAMPLES = 30  # 少于这么多个事件时，准确度只给「样本不足」提示
-METHODS = [
-    # (键, 页面上的名字)；calibrated 是占位
-    ("calibrated", "标定模型"),
-    ("ensemble", "两模式平均"),
-    ("jma_msm", "气象厅 MSM"),
-    ("ecmwf_ifs", "ECMWF"),
-    ("naive", "只看云量（对照）"),
-]
+MODEL_COLUMNS = (("jma_msm", "MSM"), ("ecmwf_ifs", "ECMWF"), (AVG, "两模式平均"))
+DEFAULT_COMBO = "yuuyake.avg"  # 页面默认显示的「方法.模型」
+NAIVE_COMBO = "naive.avg"
+CALIBRATED = "calibrated"  # 以后的标定模型，目前是占位
+# 推测页每种方法显示的分项（指数之外）
+EXTRA_FIELDS = {
+    "yuuyake": ("canvas", "gaps", "path_clear", "view"),
+    "skyglow": ("prob", "canvas", "light", "horizon", "purity"),
+    "sunsetglow": ("duration_min", "peak_min", "hue"),
+}
+
+
+def combos() -> list[dict]:
+    """准确度表的行：三种方法 × (MSM, ECMWF, 平均)，加只看云量的对照和标定模型占位。"""
+    out = []
+    for m, (name, _, _) in METHOD_REGISTRY.items():
+        for model, model_name in MODEL_COLUMNS:
+            out.append({"key": f"{m}.{model}", "method": m, "model": model, "name": f"{name} · {model_name}"})
+    out.append({"key": NAIVE_COMBO, "method": "naive", "model": AVG, "name": "只看云量（对照）"})
+    out.append({"key": CALIBRATED, "method": "calibrated", "model": None, "name": "标定模型", "placeholder": True})
+    return out
+
+
+def methods_meta() -> dict:
+    """给前端的方法和气象模型清单（名字、版本、默认组合）。"""
+    return {
+        "methods": [{"key": k, "name": name, "version": ver} for k, (name, ver, _) in METHOD_REGISTRY.items()],
+        "models": [{"key": k, "name": n} for k, n in MODEL_COLUMNS],
+        "naive": {"key": NAIVE_COMBO, "name": "只看云量（对照）"},
+        "calibrated": {"key": CALIBRATED, "name": "标定模型", "placeholder": True},
+        "default": DEFAULT_COMBO,
+    }
 RAW_PATH = re.compile(r"^raw/[a-z0-9_]+/\d{8}/[0-9A-Za-z_-]+/\d{14}\.jpg$")  # raw/<源>/<JST 日期>/<相机>/<时刻>.jpg
 
 
@@ -84,9 +111,6 @@ def _compact_archive(path: Path) -> dict:
     doc = read_archive(path)
     events = []
     for ev in doc.get("events", []):
-        scores = {}
-        for m, s in (ev.get("scores") or {}).items():
-            scores[m] = {k: s.get(k) for k in ("glow", "grade", "canvas", "path_clear", "view", "naive")}
         events.append(
             {
                 "camera_id": ev["camera_id"],
@@ -94,21 +118,43 @@ def _compact_archive(path: Path) -> dict:
                 "event": ev["event"],
                 "event_utc": ev["event_utc"],
                 "lead_h": ev["lead_h"],
-                "ensemble": ev.get("ensemble") or {},
-                "scores": scores,
+                "values": {k: (v.get("value"), v.get("grade")) for k, v in flat(ev).items()},
             }
         )
-    models = {m: {k: v for k, v in meta.items() if k in ("run_utc", "fallback", "error")} for m, meta in (doc.get("models") or {}).items()}
-    calls = sum((meta.get("calls") or 0) for meta in (doc.get("models") or {}).values())
+    models = {}
+    for m, meta in (doc.get("models") or {}).items():
+        near = (meta.get("feeds") or {}).get("near") or meta
+        models[m] = {"run_utc": meta.get("run_utc"), "error": meta.get("error"), "fallback": near.get("fallback")}
+    calls = doc.get("calls")
+    if calls is None:  # schema 1
+        calls = sum((meta.get("calls") or 0) for meta in (doc.get("models") or {}).values())
     return {
+        "path": path,
         "issued_utc": doc["issued_utc"],
+        "created_utc": doc.get("created_utc"),
         "kind": doc.get("kind"),
-        "method": doc.get("method"),
+        "versions": versions(doc),
+        "rank": archive_rank(doc),
         "models": models,
         "calls": calls,
         "attribution": doc.get("attribution"),
         "events": events,
     }
+
+
+def _extras(path: Path) -> dict[tuple, dict]:
+    """一份存档里每个事件、每个「方法.模型」的分项（推测页用）。"""
+    out = {}
+    for ev in read_archive(path).get("events", []):
+        extras = {}
+        for k, v in flat(ev).items():
+            method, model = k.split(".")
+            fields = ("spread",) if model == AVG else EXTRA_FIELDS.get(method, ())
+            e = {x: v.get(x) for x in fields if v.get(x) is not None}
+            if e:
+                extras[k] = e
+        out[_key(ev)] = extras
+    return out
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -123,17 +169,9 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 
 def method_values(ev: dict) -> dict[str, dict]:
-    """一次推测里各方法的指数和等级。naive 用同一套阈值换成等级，便于和其他方法比误差。"""
-    out: dict[str, dict] = {"calibrated": {"glow": None, "grade": None, "placeholder": True}}
-    ens = ev.get("ensemble") or {}
-    out["ensemble"] = {"glow": ens.get("glow"), "grade": ens.get("grade"), "spread": ens.get("spread")}
-    naive = []
-    for m, s in ev.get("scores", {}).items():
-        out[m] = {k: s.get(k) for k in ("glow", "grade", "canvas", "path_clear", "view")}
-        if s.get("naive") is not None:
-            naive.append(s["naive"])
-    g = sum(naive) / len(naive) if naive else None
-    out["naive"] = {"glow": None if g is None else round(g, 3), "grade": grade_of(g)}
+    """一次推测里各「方法.模型」的指数和等级（指数刻度各方法不同，只用来排序；等级都是 0–4）。"""
+    out = {k: {"value": v, "grade": g} for k, (v, g) in ev["values"].items()}
+    out[CALIBRATED] = {"value": None, "grade": None, "placeholder": True}
     return out
 
 
@@ -159,6 +197,8 @@ class Repo:
         self._vlm = _FileCache(_read_jsonl)
         self._human = _FileCache(_read_jsonl)
         self._built = (-1, -1, -1)
+        self._docs: list[dict] = []
+        self._extras: tuple[Path | None, float, dict] = (None, 0.0, {})
         self._guesses: dict[tuple, list[dict]] = {}
         self._claude: dict[tuple, dict] = {}
         self._claude_all: list[dict] = []
@@ -199,10 +239,16 @@ class Repo:
                 return
             self._built = built
             self._board_cache = None
+            best: dict[str, dict] = {}
+            for doc in self._archives.values():
+                cur = best.get(doc["issued_utc"])
+                if cur is None or doc["rank"] > cur["rank"]:
+                    best[doc["issued_utc"]] = doc
+            self._docs = [best[k] for k in sorted(best)]
             guesses: dict[tuple, list[dict]] = defaultdict(list)
-            for doc in sorted(self._archives.values(), key=lambda d: d["issued_utc"]):
+            for doc in self._docs:
                 for ev in doc["events"]:
-                    guesses[_key(ev)].append({"issued_utc": doc["issued_utc"], "kind": doc["kind"], "method": doc["method"], **ev})
+                    guesses[_key(ev)].append({"issued_utc": doc["issued_utc"], "kind": doc["kind"], **ev})
             self._guesses = dict(guesses)
             claude, claude_all = {}, []
             for recs in self._vlm.values():
@@ -253,7 +299,7 @@ class Repo:
             for m in methods.values():
                 gr = m.get("grade")
                 m["error"] = None if gr is None or truth is None else gr - truth
-            out[lead] = {"issued_utc": g["issued_utc"], "lead_h": g["lead_h"], "methods": methods}
+            out[lead] = {"issued_utc": g["issued_utc"], "lead_h": g["lead_h"], "kind": g["kind"], "methods": methods}
         return out
 
     def _camera_brief(self, cam: Camera) -> dict:
@@ -309,27 +355,24 @@ class Repo:
 
     def guess_payload(self) -> dict:
         self.refresh()
-        docs = sorted(self._archives.values(), key=lambda d: d["issued_utc"])
         now = self.clock()
         nxt = self._next_issue(now)
-        if not docs:
-            return {"issued_utc": None, "groups": [], "next_issue_utc": iso_utc(nxt)}
-        doc = docs[-1]
+        if not self._docs:
+            return {"issued_utc": None, "groups": [], "next_issue_utc": iso_utc(nxt), "methods": methods_meta()}
+        doc = self._docs[-1]
+        extras = self._latest_extras(doc["path"])
         groups: dict[tuple, list] = defaultdict(list)
         for ev in doc["events"]:
             if ev["camera_id"] not in self.cameras:
                 continue
             key = _key(ev)
-            methods = method_values(ev)
             groups[(ev["event_date"], ev["event"])].append(
                 {
                     "camera_id": ev["camera_id"],
                     "event_utc": ev["event_utc"],
                     "lead_h": ev["lead_h"],
-                    "grade": methods["ensemble"]["grade"],
-                    "glow": methods["ensemble"]["glow"],
-                    "spread": methods["ensemble"].get("spread"),
-                    "models": {m: v for m, v in methods.items() if m in ("jma_msm", "ecmwf_ifs")},
+                    "values": ev["values"],
+                    "extras": extras.get(key, {}),
                     "truth": self.truth(key),
                 }
             )
@@ -337,7 +380,7 @@ class Repo:
         for (day, event), items in sorted(groups.items(), key=lambda kv: min(i["event_utc"] for i in kv[1])):
             first = min(i["event_utc"] for i in items)
             last = max(i["event_utc"] for i in items)
-            items.sort(key=lambda i: -(i["glow"] or 0))
+            items.sort(key=lambda i: -((i["values"].get(DEFAULT_COMBO) or (None,))[0] or 0))
             out.append(
                 {
                     "event_date": day,
@@ -351,12 +394,27 @@ class Repo:
         return {
             "issued_utc": doc["issued_utc"],
             "kind": doc["kind"],
-            "method": doc["method"],
+            "versions": doc["versions"],
             "models": doc["models"],
             "attribution": doc["attribution"],
             "next_issue_utc": iso_utc(nxt),
+            "methods": methods_meta(),
             "groups": out,
         }
+
+    def _latest_extras(self, path: Path) -> dict:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return {}
+        cur_path, cur_mtime, cur = self._extras
+        if cur_path != path or cur_mtime != mtime:
+            try:
+                cur = _extras(path)
+            except (OSError, ValueError):
+                cur = {}
+            self._extras = (path, mtime, cur)
+        return cur
 
     def _next_issue(self, now: datetime) -> datetime:
         d = now.astimezone(JST).date()
@@ -407,7 +465,7 @@ class Repo:
                     "guess": self.guess_summary(key),
                 }
             )
-        return {"date": day, "event": event, "cameras": out}
+        return {"date": day, "event": event, "cameras": out, "methods": methods_meta()}
 
     def camera_payload(self, camera_id: str) -> dict | None:
         self.refresh()
@@ -450,8 +508,8 @@ class Repo:
             "truth": self.truth(key),
             "claude_grade": claude["label"].get("grade") if claude else None,
             "human_grade": human.get("grade") if human else None,
-            "guess_grade": da["methods"]["ensemble"]["grade"] if da else None,
-            "error": da["methods"]["ensemble"].get("error") if da else None,
+            "guess_grade": da["methods"].get(DEFAULT_COMBO, {}).get("grade") if da else None,
+            "error": da["methods"].get(DEFAULT_COMBO, {}).get("error") if da else None,
         }
 
     def event_payload(self, camera_id: str, day: str, event: str) -> dict | None:
@@ -506,7 +564,7 @@ class Repo:
             "truth": self.truth(key),
             "guess": self.guess_summary(key),
             "guesses": guesses,
-            "methods": METHODS,
+            "methods": methods_meta(),
         }
 
     # ---- 看板 -----------------------------------------------------------------
@@ -524,6 +582,7 @@ class Repo:
             "cameras": self._camera_quality(),
             "agreement": self._agreement(),
             "methods": self._methods(),
+            "method_meta": methods_meta(),
             "min_samples": MIN_SAMPLES,
         }
         self._board_cache = (now.timestamp(), out)
@@ -542,11 +601,11 @@ class Repo:
                 continue
             for m, v in method_values(g).items():
                 if v.get("grade") is not None:
-                    rows[m].append((v["grade"], v.get("glow"), truth))
+                    rows[m].append((v["grade"], v.get("value"), truth))
         methods = []
-        for m, name in METHODS:
-            r = rows.get(m, [])
-            entry = {"key": m, "name": name, "n": len(r), "placeholder": m == "calibrated"}
+        for c in combos():
+            r = rows.get(c["key"], [])
+            entry = {**c, "n": len(r), "placeholder": c.get("placeholder", False)}
             if r:
                 pos = [x for x in r if x[2] >= 2]
                 said = [x for x in r if x[0] >= 2]
@@ -562,7 +621,7 @@ class Repo:
                 )
             methods.append(entry)
         n = max((len(v) for v in rows.values()), default=0)
-        return {"lead": lead, "n": n, "enough": n >= MIN_SAMPLES, "methods": methods}
+        return {"lead": lead, "n": n, "enough": n >= MIN_SAMPLES, "methods": methods, "default": DEFAULT_COMBO}
 
     def _quota(self, now: datetime) -> dict:
         days: dict[str, dict] = defaultdict(lambda: {"events": 0, "tokens_in": 0, "tokens_out": 0, "cost_usd_equiv": 0.0, "runs": []})
@@ -655,8 +714,10 @@ class Repo:
                 }
             except (OSError, ValueError):
                 status = None
-        docs = sorted(self._archives.values(), key=lambda d: d["issued_utc"])
-        issues = [{"issued_utc": d["issued_utc"], "kind": d["kind"], "calls": d["calls"], "events": len(d["events"])} for d in docs[-10:]]
+        issues = [
+            {"issued_utc": d["issued_utc"], "kind": d["kind"], "calls": d["calls"], "events": len(d["events"]), "redo": d["path"].name.endswith(".redo.json.gz")}
+            for d in self._docs[-10:]
+        ]
         return {"days": days, "purge": purge, "collector": status, "issues": issues}
 
     def _camera_quality(self) -> list[dict]:
@@ -688,11 +749,11 @@ class Repo:
         return out
 
     def _abs_errors_by_camera(self) -> dict[str, list[int]]:
-        """前一天推测（两模式平均）与实况的绝对误差，按相机分组。只看有实况的事件。"""
+        """前一天推测（本站基线、两模式平均）与实况的绝对误差，按相机分组。只看有实况的事件。"""
         out: dict[str, list[int]] = defaultdict(list)
         for k in set(self._claude) | set(self._humans):
             g = self.guess_summary(k).get("day-ahead")
-            e = g and g["methods"]["ensemble"].get("error")
+            e = g and g["methods"].get(DEFAULT_COMBO, {}).get("error")
             if e is not None:
                 out[k[0]].append(abs(e))
         return out
@@ -724,12 +785,15 @@ class Repo:
         }
 
     def _methods(self) -> list[dict]:
-        seen: dict[str, dict] = {}
-        for d in sorted(self._archives.values(), key=lambda d: d["issued_utc"]):
-            m = seen.setdefault(d["method"] or "?", {"method": d["method"], "first_utc": d["issued_utc"], "issues": 0})
-            m["last_utc"] = d["issued_utc"]
-            m["issues"] += 1
-        return list(seen.values())
+        """各方法各版本覆盖的发布（重做过的发布按重做后的版本算）。"""
+        seen: dict[tuple, dict] = {}
+        for d in self._docs:
+            for m, ver in d["versions"].items():
+                name = METHOD_REGISTRY[m][0] if m in METHOD_REGISTRY else m
+                e = seen.setdefault((m, ver), {"key": m, "name": name, "method": ver, "first_utc": d["issued_utc"], "issues": 0})
+                e["last_utc"] = d["issued_utc"]
+                e["issues"] += 1
+        return sorted(seen.values(), key=lambda e: (list(METHOD_REGISTRY).index(e["key"]) if e["key"] in METHOD_REGISTRY else 9, e["first_utc"]))
 
     # ---- 写入（需登录，由 app 层检查） ----------------------------------------
 

@@ -1,4 +1,5 @@
 import json
+import math
 import tempfile
 import unittest
 import urllib.parse
@@ -8,56 +9,96 @@ from pathlib import Path
 
 from helpers import ROOT, make_camera, make_settings
 
-from yuuyake.forecast import baseline
+from yuuyake.forecast import baseline, methods, skyglow, sunsetglow
 from yuuyake.forecast.geometry import destination, grid_key, ray_height_km, sun_path
 from yuuyake.forecast.issue import (
     ForecastConfig,
+    PointSet,
     archive_path,
+    best_per_issue,
+    estimate_calls,
     issue_forecast,
     issue_times,
     latest_archive,
+    load_archives,
     load_forecast_config,
     plan_targets,
     read_archive,
+    record_usage,
+    rescore_baseline,
+    spent_on,
     write_archive,
 )
-from yuuyake.forecast.models import MODELS, run_for
-from yuuyake.forecast.openmeteo import Budget, OpenMeteo, OpenMeteoError
+from yuuyake.forecast.models import FAMILIES, MODELS, run_for
+from yuuyake.forecast.openmeteo import Budget, OpenMeteo, OpenMeteoError, call_weight
 from yuuyake.httpclient import HttpStats, Response
 
 UTC = timezone.utc
 
 
-class FakeOpenMeteo:
-    """仿 Single Runs API：按查询参数生成逐时序列；可让某个模式的某次运行「不可用」。"""
+DEFAULTS = {
+    "cloud_cover_low": 10,
+    "cloud_cover_mid": 60,
+    "cloud_cover_high": 30,
+    "cloud_cover": 70,
+    "relative_humidity_2m": 70,
+    "precipitation": 0,
+    "visibility": 30000,
+    "boundary_layer_height": 800,
+    "temperature_500hPa": -20,
+    "geopotential_height_500hPa": 5600,
+    "aerosol_optical_depth": 0.1,
+    # 气压层云量：600 hPa（中云）和 300 hPa（卷云）有云，其余晴
+    "cloud_cover_600hPa": 60,
+    "cloud_cover_300hPa": 30,
+}
 
-    def __init__(self, values=None, unavailable=(), remaining=600.0):
-        self.values = values or {"cloud_cover_low": 10, "cloud_cover_mid": 60, "cloud_cover_high": 30, "cloud_cover": 70}
+
+class FakeOpenMeteo:
+    """仿 Single Runs API 和 Air Quality API：按查询参数生成逐时序列；可让某个模式的某次运行「不可用」。
+
+    没给值的变量：气压层云量为 0，其他为 None（模式没有这个变量，例如 MSM 的能见度）。
+    """
+
+    def __init__(self, values=None, unavailable=(), remaining=600.0, status=None):
+        self.values = {**DEFAULTS, **(values or {})}
         self.unavailable = set(unavailable)
         self.remaining = remaining
+        self.status = status  # (状态码, 原因)：让所有请求都失败
         self.requests: list[dict] = []
         self.stats = HttpStats()
 
     def get(self, url, *, method="GET"):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).items()}
+        q["_host"] = urllib.parse.urlsplit(url).hostname
         self.requests.append(q)
         lats = q["latitude"].split(",")
         h = Message()
-        h["X-RateLimit-Cost"] = str(float(len(lats)))
+        h["X-RateLimit-Cost"] = str(float(len(lats)) * max(1.0, len(q["hourly"].split(",")) / 10))
         self.remaining -= len(lats)
         h["X-RateLimit-Remaining"] = str(self.remaining)
         h["X-RateLimit-Reset"] = "0"
-        if (q["models"], q["run"]) in self.unavailable:
-            body = {"error": True, "reason": "No data is available for this location"}
-            return Response(url, 400, h, json.dumps(body).encode())
-        run = datetime.fromisoformat(q["run"]).replace(tzinfo=UTC)
-        n = int(q["forecast_hours"])
+        if self.status:
+            return Response(url, self.status[0], h, json.dumps({"error": True, "reason": self.status[1]}).encode())
+        if q["_host"].startswith("air-quality"):
+            start = datetime.fromisoformat(q["start_date"]).replace(tzinfo=UTC)
+            n = ((datetime.fromisoformat(q["end_date"]).replace(tzinfo=UTC) - start).days + 1) * 24
+            run = start
+        else:
+            outside = q["models"] == "jma_msm" and any(
+                not (22.4 <= float(a) <= 47.6 and 120 <= float(b) <= 150) for a, b in zip(lats, q["longitude"].split(","), strict=True)
+            )  # 和真的一样：只要有一个点在 MSM 范围外，整个请求报错
+            if (q["models"], q["run"]) in self.unavailable or outside:
+                body = {"error": True, "reason": "No data is available for this location"}
+                return Response(url, 400, h, json.dumps(body).encode())
+            run = datetime.fromisoformat(q["run"]).replace(tzinfo=UTC)
+            n = int(q["forecast_hours"])
         times = [(run + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M") for i in range(n)]
         docs = []
         for _ in lats:
             hourly = {"time": times}
             for var in q["hourly"].split(","):
-                v = self.values[var]
+                v = self.values.get(var, 0 if var.endswith("hPa") and var.startswith("cloud_cover_") else None)
                 hourly[var] = [v(i) if callable(v) else v for i in range(n)]
             docs.append({"latitude": 0, "longitude": 0, "hourly": hourly})
         body = docs if len(docs) > 1 else docs[0]
@@ -118,6 +159,24 @@ class OpenMeteoClientTest(unittest.TestCase):
         self.assertAlmostEqual(data.at("cloud_cover_low", 0, when), 35.0)
         self.assertIsNone(data.at("cloud_cover_low", 0, datetime(2026, 12, 12, 9, 30, tzinfo=UTC)))  # 超出序列
 
+    def test_call_weight_and_air_quality(self):
+        self.assertEqual((call_weight(8), call_weight(10), call_weight(15)), (1.0, 1.0, 1.5))
+        fake = FakeOpenMeteo()
+        start = datetime(2026, 12, 12, 6, tzinfo=UTC)
+        data = OpenMeteo(fake).air_quality([(35, 139), (33, 131)], start, start + timedelta(hours=30))
+        self.assertEqual(fake.requests[0]["_host"], "air-quality-api.open-meteo.com")
+        self.assertEqual((fake.requests[0]["start_date"], fake.requests[0]["end_date"]), ("2026-12-12", "2026-12-13"))
+        self.assertEqual(data.calls, 2.0)
+        self.assertAlmostEqual(data.at("aerosol_optical_depth", 1, start + timedelta(minutes=30)), 0.1)
+
+    def test_hourly_or_daily_limit_fails_fast(self):
+        fake = FakeOpenMeteo(status=(429, "Hourly API request limit exceeded. Please try again in the next hour."))
+        slept = []
+        api = OpenMeteo(fake, budget=Budget(sleep=slept.append))
+        with self.assertRaises(OpenMeteoError):
+            api.single_run("jma_msm", datetime(2026, 12, 12, 12, tzinfo=UTC), [(35, 139)], 5)
+        self.assertEqual((len(fake.requests), slept), (1, []))  # 不重试、不等
+
     def test_error_and_budget_sleep(self):
         run = datetime(2026, 12, 12, 12, tzinfo=UTC)
         fake = FakeOpenMeteo(unavailable={("jma_msm", "2026-12-12T12:00")})
@@ -150,11 +209,111 @@ class BaselineTest(unittest.TestCase):
         s = baseline.score_path(self.D, [None] * 6, [40] * 6, [40] * 6, [50] * 6)
         self.assertIsNone(s.glow)
 
-    def test_ensemble(self):
-        e = baseline.ensemble({"a": self.score(0, 40, 40), "b": self.score(100, 0, 0), "c": baseline.Score(None, None)})
-        self.assertEqual(e["n_models"], 2)
-        self.assertEqual(e["p_grade_ge2"], 0.5)
-        self.assertIsNone(baseline.ensemble({})["glow"])
+    def test_overcast_mid_high_is_poor(self):
+        """2026-12-13 的情形：中高云满天、一直延伸到太阳方向 300 km 以外。v0 打成 3–4 级，v1 应该很低。"""
+        n = len(self.D)
+        overcast = baseline.score_path(self.D, [5] * n, [95] * n, [95] * n, [100, 100, 100, None, None, None])
+        self.assertLessEqual(overcast.grade, 1)
+        self.assertAlmostEqual(overcast.gaps, baseline.OVERCAST[1])
+        broken = baseline.score_path(self.D, [5] * n, [50, 50, 50, 10, 10, 10], [40] * n, [60, 60, 60, None, None, None])
+        self.assertGreaterEqual(broken.grade, 3)
+
+    def test_far_block_weights_layers(self):
+        self.assertEqual(baseline.far_block(0, 0, 0), 0.0)
+        self.assertGreater(baseline.far_block(0.8, 0, 0), baseline.far_block(0, 0.8, 0))
+        self.assertGreater(baseline.far_block(0, 0.8, 0), baseline.far_block(0, 0, 0.8))
+
+
+class SkyglowTest(unittest.TestCase):
+    def weather(self, **kw):
+        w = {"cc_low": 0, "cc_mid": 0, "cc_high": 0, "rh": 60, "precip": 0, "vis": 30000, "blh": 800, "aod": 0.1, "aod_up": 0.1}
+        w.update(kw)
+        for k in ("low", "mid", "high"):
+            w.setdefault(f"cc_{k}_up", w[f"cc_{k}"])
+        return w
+
+    def test_upstream_weight(self):
+        self.assertAlmostEqual(skyglow.upstream_weight(240, 240, 0), 1.0)
+        self.assertEqual(skyglow.upstream_weight(240, 240 + 85, 120), 0.0)  # 偏离太阳方位 80° 以外不计
+        self.assertLess(skyglow.upstream_weight(240, 240, 380), skyglow.upstream_weight(240, 240, 120))
+        self.assertIsNone(skyglow.upstream_mean(90, [(380.0, 270, 50.0)]))  # 权重太小
+        self.assertIsNone(skyglow.upstream_mean(240, [(120.0, 240, None)]))
+        self.assertAlmostEqual(skyglow.upstream_mean(240, [(120.0, 225, 40.0), (120.0, 270, 40.0)]), 40.0)
+        self.assertEqual(len(skyglow.ring_geometry()), 24)
+
+    def test_high_cloud_with_clear_horizon_beats_clear_and_overcast(self):
+        elev = -1.0
+        clear = skyglow.assess(self.weather(), elev)
+        cirrus = skyglow.assess(self.weather(cc_high=70, cc_mid=20), elev)
+        overcast = skyglow.assess(self.weather(cc_low=100, cc_mid=100, cc_high=100, rh=95, precip=1.0), elev)
+        self.assertGreater(cirrus["value"], clear["value"])
+        self.assertGreater(cirrus["value"], overcast["value"])
+        self.assertGreater(cirrus["prob"], overcast["prob"])
+        self.assertIn(cirrus["grade"], range(5))
+        self.assertEqual(skyglow.TO_GRADE[skyglow.native_grade(10)], 4)
+        self.assertEqual(skyglow.grade_of(None), None)
+
+    def test_missing_cloud_gives_none_and_missing_vis_is_estimated(self):
+        self.assertIsNone(skyglow.assess(self.weather(cc_low=None), -1.0)["value"])
+        no_vis = skyglow.assess(self.weather(cc_high=60, vis=None, blh=None), -1.0)
+        self.assertIsNotNone(no_vis["value"])
+        self.assertTrue(0 < no_vis["purity"] <= 1)
+
+
+class SunsetglowTest(unittest.TestCase):
+    LEVELS = (1000, 925, 850, 700, 600, 500, 400, 300)
+    XS = (-300, -200, -150, -100, -50, 0, 50, 100, 150, 200, 300, 400, 500, 600, 700)
+    ELEV = {m: -0.18 * m for m in sunsetglow.OFFSETS}  # 日落后太阳每分钟约降 0.18°
+
+    def cols(self, f):
+        return [sunsetglow.column({p: f(x, p) for p in self.LEVELS}, -20, 5600) for x in self.XS]
+
+    def test_column_and_cloud_physics(self):
+        col = sunsetglow.column({300: 50, 850: 100, 925: None}, t500=-20, z500=5600)
+        self.assertEqual([round(c, 2) for _, _, c in col], [1.0, 0.5])  # 按高度排序，缺测的层去掉
+        self.assertTrue(1.3 < col[0][0] < 1.6 and 8.8 < col[1][0] < 9.6)
+        self.assertEqual((sunsetglow.cloud_beta(0), sunsetglow.cloud_beta(-50)), (10.0, 1.0))
+        self.assertEqual(sunsetglow.effective_extinction(0, 10), 0.0)
+        self.assertAlmostEqual(sunsetglow.effective_extinction(1.0, 2.0), 2.0)
+        # 半满的云块层：一半的光从缝里透过
+        half = sunsetglow.effective_extinction(0.5, 10)
+        self.assertAlmostEqual(math.exp(-half * sunsetglow.CLOUD_ELEMENT_KM), 0.5, places=3)
+        self.assertEqual([sunsetglow.grade_of(x) for x in (0, 0.5, 1.2, 1.7, 3)], [0, 1, 2, 3, 4])
+
+    def test_clear_and_overcast_low_do_not_glow(self):
+        clear = sunsetglow.forecast(list(self.XS), self.cols(lambda x, p: 0), 0.1, self.ELEV)
+        self.assertEqual((clear["value"], clear["grade"], clear["duration_min"]), (0.0, 0, 0))
+        low = sunsetglow.forecast(list(self.XS), self.cols(lambda x, p: 100 if p in (925, 850) else 0), 0.1, self.ELEV)
+        self.assertEqual(low["grade"], 0)
+
+    def test_overhead_mid_cloud_with_clear_sun_side_glows(self):
+        r = sunsetglow.forecast(list(self.XS), self.cols(lambda x, p: 60 if p == 500 and -100 <= x <= 150 else 0), 0.1, self.ELEV)
+        self.assertGreater(r["value"], 0.3)
+        self.assertGreater(r["duration_min"], 0)
+        self.assertIsNotNone(r["hue"])
+        # 同样的云，但太阳方向远处被厚低云挡住：几乎不亮
+        blocked = sunsetglow.forecast(
+            list(self.XS), self.cols(lambda x, p: 60 if p == 500 and -100 <= x <= 150 else (100 if p in (925, 850) and x >= 200 else 0)), 0.1, self.ELEV
+        )
+        self.assertLess(blocked["value"], r["value"])
+
+
+class MethodsTest(unittest.TestCase):
+    def test_schema1_normalized_and_flattened(self):
+        old = {"scores": {"jma_msm": {"glow": 0.5, "grade": 3, "naive": 0.4}, "ecmwf_ifs": {"glow": 0.3, "grade": 2, "naive": 0.6}}}
+        f = methods.flat(old)
+        self.assertEqual(f["yuuyake.jma_msm"]["value"], 0.5)
+        self.assertEqual((f["yuuyake.avg"]["value"], f["yuuyake.avg"]["grade"], f["yuuyake.avg"]["spread"]), (0.4, 2, 1))
+        self.assertEqual(f["naive.avg"]["value"], 0.5)
+        self.assertNotIn("skyglow.avg", f)
+        self.assertEqual(methods.versions({"method": "baseline-v0"}), {"yuuyake": "baseline-v0"})
+
+    def test_average_uses_method_scale(self):
+        ev = {"guesses": {"sunsetglow": {"jma_msm": {"value": 1.2, "grade": 2}, "ecmwf_ifs": {"value": 0.2, "grade": 0}},
+                          "skyglow": {"jma_msm": {"value": None, "grade": None}}}}  # fmt: skip
+        f = methods.flat(ev)
+        self.assertEqual((f["sunsetglow.avg"]["value"], f["sunsetglow.avg"]["grade"], f["sunsetglow.avg"]["spread"]), (0.7, 1, 2))
+        self.assertEqual(f["skyglow.avg"], {"value": None, "grade": None, "spread": None})
 
 
 class IssueTest(unittest.TestCase):
@@ -170,27 +329,64 @@ class IssueTest(unittest.TestCase):
 
     def test_plan_targets_next_24h(self):
         t = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)  # 12/13 01:00 JST → 当天日出、日落
-        targets = plan_targets([self.cam], self.settings, t, 24, self.cfg.distances_km)
+        targets = plan_targets([self.cam], self.settings, t, 24)
         self.assertEqual([x.event for x in targets], ["sunrise", "sunset"])
         self.assertEqual({x.event_date for x in targets}, {"2026-12-13"})
         self.assertTrue(90 < targets[0].sun_az_deg < 130 and 230 < targets[1].sun_az_deg < 270)
+
+    def test_point_sets_and_estimate(self):
+        near = PointSet(0.05)
+        self.assertEqual(near.add(35.001, 139.001), near.add(35.002, 139.002))
+        self.assertEqual(near.points[0], (35.001, 139.001))  # 近处请求原坐标
+        far = PointSet(0.5, snap=True)
+        far.add(35.2, 139.3)
+        self.assertEqual(far.points[0], (35.0, 139.5))  # 远处请求格子中心
+        est = estimate_calls([self.cam], self.settings, self.cfg, datetime(2026, 12, 12, 16, 0, tzinfo=UTC))
+        self.assertEqual(est["events"], 2)
+        self.assertEqual(set(est["calls_by_model"]), {"jma_msm", "ecmwf_ifs", "aod"})
+        only_base = estimate_calls([self.cam], self.settings, ForecastConfig(methods=("yuuyake",)), datetime(2026, 12, 12, 16, 0, tzinfo=UTC))
+        self.assertLess(only_base["calls"], est["calls"])
+        self.assertNotIn("aod", only_base["calls_by_model"])
 
     def test_issue_and_archive(self):
         fake = FakeOpenMeteo()
         t = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)
         doc = issue_forecast([self.cam], self.settings, self.cfg, OpenMeteo(fake), t, now=t + timedelta(minutes=3))
-        self.assertEqual(doc["kind"], "live")
-        self.assertEqual(len(doc["events"]), 2)
+        self.assertEqual((doc["schema"], doc["kind"], len(doc["events"])), (2, "live", 2))
+        self.assertEqual(doc["methods"], {m: methods.METHODS[m][1] for m in ("yuuyake", "skyglow", "sunsetglow")})
         self.assertEqual(doc["models"]["jma_msm"]["run_utc"], "2026-12-12T12:00:00Z")
+        self.assertEqual(doc["models"]["ecmwf_ifs"]["feeds"]["levels"]["model"], FAMILIES["ecmwf_ifs"].levels_model)
+        self.assertGreater(doc["aod"]["points"], 0)
+        models_requested = {q.get("models") for q in fake.requests}
+        self.assertEqual(models_requested, {"jma_msm", "ecmwf_ifs", "ecmwf_ifs025", None})  # None：气溶胶
         ev = doc["events"][0]
         self.assertEqual(ev["inputs"]["jma_msm"]["low"], [10.0] * 6)
-        self.assertEqual(ev["ensemble"]["n_models"], 2)
-        self.assertGreaterEqual(ev["ensemble"]["grade"], 2)
+        self.assertEqual(ev["aod"], 0.1)
+        for m in ("yuuyake", "skyglow", "sunsetglow"):
+            for fam in ("jma_msm", "ecmwf_ifs"):
+                self.assertIsNotNone(ev["guesses"][m][fam]["value"], (m, fam))
+        self.assertGreaterEqual(ev["guesses"]["yuuyake"]["jma_msm"]["grade"], 2)
+        self.assertIn("hue", ev["guesses"]["sunsetglow"]["jma_msm"])
         path = write_archive(self.data, doc)
         self.assertEqual(path, archive_path(self.data, t))
         self.assertTrue(path.name.endswith("20261212T1600Z.json.gz") and path.parent.name == "20261213")
         self.assertEqual(read_archive(path)["events"][1]["event"], "sunset")
         self.assertEqual(latest_archive(self.data), path)
+
+    def test_points_outside_msm_are_skipped(self):
+        """知床附近的相机：日出方向 700 km 出了 MSM 范围。范围外的点不请求，当缺测处理，不能让整组请求失败。"""
+        cam = make_camera(code="10101", lat=44.1, lon=145.1)
+        t = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)
+        fake = FakeOpenMeteo()
+        doc = issue_forecast([cam], self.settings, self.cfg, OpenMeteo(fake), t, now=t)
+        far = doc["models"]["jma_msm"]["feeds"]["far"]
+        self.assertGreater(far["outside"], 0)
+        self.assertIsNone(far["error"])
+        sunrise = doc["events"][0]
+        self.assertEqual(sunrise["event"], "sunrise")
+        for m in ("yuuyake", "skyglow", "sunsetglow"):
+            self.assertIsNotNone(sunrise["guesses"][m]["jma_msm"]["value"], m)
+        self.assertEqual(doc["models"]["ecmwf_ifs"]["feeds"]["far"]["outside"], 0)  # 全球模式不受影响
 
     def test_falls_back_to_previous_run_and_marks_backfill(self):
         t = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)
@@ -199,7 +395,7 @@ class IssueTest(unittest.TestCase):
             doc = issue_forecast([self.cam], self.settings, self.cfg, OpenMeteo(fake), t, now=t + timedelta(days=2))
         self.assertEqual(doc["kind"], "backfill")
         self.assertEqual(doc["models"]["jma_msm"]["run_utc"], "2026-12-12T09:00:00Z")
-        self.assertEqual(doc["models"]["jma_msm"]["fallback"], 1)
+        self.assertEqual(doc["models"]["jma_msm"]["feeds"]["near"]["fallback"], 1)
 
     def test_all_runs_unavailable_keeps_event_without_scores(self):
         t = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)
@@ -208,12 +404,44 @@ class IssueTest(unittest.TestCase):
         with self.assertLogs("yuuyake.forecast.issue", "WARNING"):
             doc = issue_forecast([self.cam], self.settings, cfg, OpenMeteo(fake), t, now=t)
         self.assertTrue(doc["models"]["jma_msm"]["error"])
-        self.assertIsNone(doc["events"][0]["ensemble"]["glow"])
+        self.assertEqual(methods.flat(doc["events"][0]), {})
+
+    def test_rescore_and_pick_one_archive_per_issue(self):
+        t = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)
+        v0 = {
+            "issued_utc": "2026-12-12T16:00:00Z", "created_utc": "2026-12-12T16:01:00Z", "kind": "live", "method": "baseline-v0",
+            "distances_km": [0, 25, 50, 100, 200, 300], "models": {"jma_msm": {"run_utc": "x", "calls": 5, "points": 5}},
+            "events": [{"camera_id": "c", "code": "1", "event": "sunset", "event_date": "2026-12-13", "event_utc": "2026-12-13T07:30:00Z",
+                        "lead_h": 15.5, "inputs": {"jma_msm": {"low": [5] * 6, "mid": [95] * 6, "high": [95] * 6, "total": [100, 100, 100, None, None, None]}},
+                        "scores": {"jma_msm": {"glow": 0.7, "grade": 4}}, "ensemble": {"glow": 0.7, "grade": 4}}],
+        }  # fmt: skip
+        new = rescore_baseline(v0, now=t + timedelta(days=1))
+        self.assertEqual((new["schema"], new["methods"], new["calls"]), (2, {"yuuyake": baseline.VERSION}, 0.0))
+        self.assertEqual(new["redo_of"]["methods"], {"yuuyake": "baseline-v0"})
+        self.assertEqual(new["kind"], "live")  # 重算不改变「当时是实时发布」
+        self.assertLessEqual(new["events"][0]["guesses"]["yuuyake"]["jma_msm"]["grade"], 1)
+        self.assertNotIn("scores", new["events"][0])
+        write_archive(self.data, v0)
+        path = write_archive(self.data, new, redo=True)
+        self.assertTrue(path.name.endswith("20261212T1600Z.redo.json.gz"))
+        docs = load_archives(self.data)
+        self.assertEqual(len(docs), 1)
+        self.assertEqual(docs[0]["methods"], {"yuuyake": baseline.VERSION})
+        self.assertEqual(best_per_issue([new, v0])[0], new)
+
+    def test_usage_ledger(self):
+        doc = {"issued_utc": "2026-12-12T16:00:00Z", "created_utc": "2026-12-12T16:01:00Z", "calls": 3500.0}
+        record_usage(self.data, doc, "issue")
+        record_usage(self.data, {**doc, "created_utc": "2026-12-13T04:01:00Z"}, "issue")
+        self.assertEqual(spent_on(self.data, "2026-12-12"), 3500.0)
+        self.assertEqual(spent_on(self.data, "2026-12-11"), 0.0)
 
     def test_repo_config_loads(self):
         cfg = load_forecast_config(ROOT / "config" / "forecast.toml", env={})
         self.assertEqual(cfg.distances_km[0], 0)
-        self.assertTrue(set(cfg.models) <= set(MODELS))
+        self.assertTrue(set(cfg.models) <= set(FAMILIES))
+        self.assertEqual(set(cfg.methods), set(methods.METHODS))
+        self.assertIn(0.0, cfg.section_km)
 
 
 class EvaluateTest(unittest.TestCase):
@@ -248,7 +476,9 @@ class EvaluateTest(unittest.TestCase):
             same_day = evaluate(data, "same-day")
             self.assertEqual(same_day["events_matched"], 2)
             self.assertEqual(same_day["base_rate_grade_ge2"], 0.5)
-            self.assertIn("v0:ensemble", same_day["methods"])
+            self.assertIn("yuuyake.avg", same_day["methods"])
+            self.assertIn("sunsetglow.jma_msm", same_day["methods"])
+            self.assertIn("mae_grade", same_day["methods"]["skyglow.avg"])
             self.assertEqual(evaluate(data, "day-ahead")["events_matched"], 0)
 
 

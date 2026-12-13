@@ -1,12 +1,14 @@
-"""把预报存档和标签按事件对齐，算出各方法的成绩。所有模型版本都用这一个口径比。
+"""把推测存档和标签按事件对齐，算出各方法的成绩。所有方法、版本都用这一个口径比。
 
 - 事件键：``(camera_id, event_date, event)``；
 - 每个事件取一次发布：在指定时效区间内、离事件最近的那次（same-day: 0–12 小时，day-ahead: 12–36 小时）；
+  同一发布时刻有原始和重做两份存档时取一份（issue.best_per_issue）；
+- 方法：``方法.气象模型``（yuuyake.jma_msm、…、sunsetglow.avg），加上只看云量的 naive.avg，见 methods.flat；
 - 标签：视觉大模型标签里 ``usable`` 为真的；同一事件有多个模型的标签时，按 ``--label-model`` 选一个；
 - 指标：
-  - Spearman：预报指数与 0–4 级标签的秩相关；
+  - Spearman：各方法自己的指数与 0–4 级标签的秩相关（各方法刻度不同，只比排序）；
   - AUC：区分「≥2 级」与「<2 级」的能力；
-  - Brier：只对给出概率的方法（多模式平均的 ≥2 级模式占比）；
+  - MAE：换算成 0–4 级后与标签的平均绝对误差；
   - 以及样本数、标签里 ≥2 级的比例（基础率）。
 同一天气系统下的相机高度相关，有效样本远少于事件数；这里先报点估计，置信区间以后按日期分组自助法补上。
 """
@@ -17,7 +19,8 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
-from yuuyake.forecast.issue import read_archive
+from yuuyake.forecast.issue import load_archives
+from yuuyake.forecast.methods import flat
 
 LEADS = {"same-day": (0.0, 12.0), "day-ahead": (12.0, 36.0)}
 
@@ -40,9 +43,7 @@ def load_labels(data_dir: Path, model: str | None = None) -> dict[tuple, dict]:
 def load_forecasts(data_dir: Path, lead: str) -> dict[tuple, dict]:
     lo, hi = LEADS[lead]
     best: dict[tuple, dict] = {}
-    root = Path(data_dir) / "derived" / "forecast"
-    for path in sorted(root.glob("*/*.json.gz")) if root.exists() else []:
-        doc = read_archive(path)
+    for doc in load_archives(data_dir):
         for ev in doc["events"]:
             if not lo <= ev["lead_h"] < hi:
                 continue
@@ -52,12 +53,9 @@ def load_forecasts(data_dir: Path, lead: str) -> dict[tuple, dict]:
     return best
 
 
-def predictions(ev: dict) -> dict[str, float | None]:
-    out = {f"v0:{m}": s.get("glow") for m, s in ev["scores"].items()}
-    out["v0:ensemble"] = ev["ensemble"].get("glow")
-    naive = [s.get("naive") for s in ev["scores"].values() if s.get("naive") is not None]
-    out["naive-cloud-cover"] = sum(naive) / len(naive) if naive else None
-    return out
+def predictions(ev: dict) -> dict[str, tuple[float | None, int | None]]:
+    """{方法.模型: (指数, 0–4 级)}。"""
+    return {k: (v.get("value"), v.get("grade")) for k, v in flat(ev).items()}
 
 
 def _ranks(xs: list[float]) -> list[float]:
@@ -99,24 +97,21 @@ def evaluate(data_dir: Path, lead: str = "day-ahead", label_model: str | None = 
     labels = load_labels(data_dir, label_model)
     forecasts = load_forecasts(data_dir, lead)
     keys = sorted(set(labels) & set(forecasts))
-    by_method: dict[str, tuple[list, list]] = defaultdict(lambda: ([], []))
-    probs, outcomes = [], []
+    by_method: dict[str, list[tuple]] = defaultdict(list)
     for key in keys:
         grade = labels[key]["label"]["grade"]
-        for method, value in predictions(forecasts[key]).items():
+        for method, (value, g) in predictions(forecasts[key]).items():
             if value is not None:
-                by_method[method][0].append(value)
-                by_method[method][1].append(grade)
-        p = forecasts[key]["ensemble"].get("p_grade_ge2")
-        if p is not None:
-            probs.append(p)
-            outcomes.append(1.0 if grade >= 2 else 0.0)
+                by_method[method].append((value, g, grade))
     methods = {}
-    for method, (xs, ys) in sorted(by_method.items()):
+    for method, rows in sorted(by_method.items()):
+        xs, ys = [r[0] for r in rows], [r[2] for r in rows]
+        graded = [r for r in rows if r[1] is not None]
         methods[method] = {
-            "n": len(xs),
+            "n": len(rows),
             "spearman": spearman(xs, ys),
             "auc_grade_ge2": auc(xs, [y >= 2 for y in ys]),
+            "mae_grade": round(sum(abs(r[1] - r[2]) for r in graded) / len(graded), 3) if graded else None,
         }
     grades = [labels[k]["label"]["grade"] for k in keys]
     return {
@@ -127,8 +122,5 @@ def evaluate(data_dir: Path, lead: str = "day-ahead", label_model: str | None = 
         "events_matched": len(keys),
         "days": len({k[1] for k in keys}),
         "base_rate_grade_ge2": round(sum(g >= 2 for g in grades) / len(grades), 3) if grades else None,
-        "brier_ensemble_p_ge2": round(sum((p - o) ** 2 for p, o in zip(probs, outcomes, strict=True)) / len(probs), 4)
-        if probs
-        else None,
         "methods": methods,
     }
