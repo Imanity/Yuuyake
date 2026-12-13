@@ -79,6 +79,10 @@ docs/                 规划、设计、进度、运维与调研文档
 - Remote Dashboard 通过 `/etc/remote-dashboard/projects.json` 登记（root 所有、0644，改完用 `sudo /usr/local/libexec/remote-dashboard-helper validate` 校验）。登记内容见 `deploy/remote-dashboard/project.json`（同样是模板）。
 - 详细步骤见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
 
+## 沟通
+
+- 回复项目负责人一律用中文，包括进度说明、提问和总结；代码、命令、日志和报错原文保持原样。
+
 ## 文档
 
 - 文档用中文。完成一个里程碑或一次工作结束时，更新 [docs/PROGRESS.md](docs/PROGRESS.md)（日期用绝对日期）。
