@@ -118,7 +118,7 @@ journalctl -u yuuyake-label -n 30 --no-pager
 
 公开地址 `https://<VM 地址>:8082/`（GCP 防火墙已放行 8082）。页面、接口和登录的设计见 DESIGN「网页」。
 
-### 首次上线（一次性，需要 sudo）
+### 首次上线（一次性，需要 sudo；已于 2026-12-13 完成）
 
 1. 部署两次。VM 上的旧部署脚本不认识新单元，第一次部署时会先把自己更新；第二次才会生成访问密钥、安装并启动 `yuuyake-web`：
 
@@ -126,7 +126,7 @@ journalctl -u yuuyake-label -n 30 --no-pager
    ~/apps/yuuyake/bin/deploy.sh main && ~/apps/yuuyake/bin/deploy.sh main
    ```
 
-2. 装 nginx 配置，证书沿用 8081 端口那张 IP 证书（它的续期钩子会重载 nginx）：
+2. 装 nginx 配置，证书沿用 8081 端口那张 IP 证书。它是短期证书，certbot 定时器每天检查两次，续期钩子 `/etc/letsencrypt/renewal-hooks/deploy/remote-dashboard` 会 `nginx -t` 后重载 nginx，8082 随之换上新证书：
 
    ```sh
    sudo grep -h 'ssl_certificate ' /etc/nginx/conf.d/*.conf      # 找到 8081 用的 /etc/letsencrypt/live/<证书名>

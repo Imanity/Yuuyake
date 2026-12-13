@@ -283,6 +283,7 @@ class WebTest(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(cm.exception.code, 401)
+            cm.exception.close()
         finally:
             httpd.shutdown()
             httpd.server_close()
