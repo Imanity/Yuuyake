@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="给摄影爱好者的火烧云（朝焼け・夕焼け）趣味推测：日本 91 处公开相机位置的推测、实况回顾与准确度看板。不是天气预报。">
+<meta name="color-scheme" content="light dark">
+<title>Yuuyake · 火烧云推测（摄影参考）</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/vendor/leaflet/leaflet.css?v={{REV}}">
+<link rel="stylesheet" href="/app.css?v={{REV}}">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/guess" aria-label="Yuuyake 首页">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span class="brand-text"><b>Yuuyake</b><small>火烧云推测 · 摄影参考</small></span>
+  </a>
+  <nav class="tabs" aria-label="页面">
+    <a href="#/guess" data-page="guess">推测</a>
+    <a href="#/review" data-page="review">回顾</a>
+    <a href="#/board" data-page="board">看板</a>
+    <a href="#/about" data-page="about">说明</a>
+  </nav>
+  <div class="who" id="who"></div>
+</header>
+<main id="app" tabindex="-1"><p class="loading">加载中…</p></main>
+<footer class="foot" id="foot">
+  <p class="disclaimer">本站是给摄影爱好者的火烧云<b>趣味推测</b>，不是天气预报，也不提供气象信息。出门前请以气象厅等官方信息为准。</p>
+  <p class="credits" id="credits">出典：気象庁ホームページ（監視カメラ画像） · Weather data by Open-Meteo.com · 地図：国土地理院</p>
+</footer>
+<dialog id="login">
+  <form method="dialog" id="login-form">
+    <h2>标注者登录</h2>
+    <p class="muted">只有人工打分和相机开关需要登录，浏览不需要。登录一次，这台设备一年内不用再输。</p>
+    <label>访问密钥<input name="key" type="password" autocomplete="current-password" required></label>
+    <p class="error" id="login-error" role="alert"></p>
+    <div class="row-end">
+      <button type="button" class="btn ghost" id="login-cancel">取消</button>
+      <button type="submit" class="btn primary">登录</button>
+    </div>
+  </form>
+</dialog>
+<div id="tooltip" role="tooltip" hidden></div>
+<script src="/vendor/leaflet/leaflet.js?v={{REV}}"></script>
+<script type="module" src="/js/main.js?v={{REV}}"></script>
+</body>
+</html>

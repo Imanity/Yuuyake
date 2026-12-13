@@ -1,0 +1,42 @@
+# 模板：@USER@ / @GROUP@ / @HOME@ 由 deploy/bin/deploy.sh 按部署用户渲染后安装到 /etc/systemd/system/
+[Unit]
+Description=Yuuyake 网页（推测、回顾、看板；只监听本机，由 nginx 在 8082 端口做 TLS）
+Documentation=https://github.com/Imanity/Yuuyake/blob/main/docs/OPERATIONS.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@HOME@/apps/yuuyake/app
+Environment=PYTHONPATH=@HOME@/apps/yuuyake/app/src
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=YUUYAKE_DATA_DIR=@HOME@/.local/share/yuuyake
+# 访问密钥（YUUYAKE_WEB_KEY），root 所有、0600，由部署脚本首次生成；没有时网页照常、只是不能登录
+EnvironmentFile=-/etc/yuuyake/web.env
+ExecStart=/usr/bin/python3 -m yuuyake web serve --host 127.0.0.1 --port 8797
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+MemoryAccounting=yes
+# 推测存档按精简后的事件缓存在内存里，约每年 +50 MB；超过时再改成按需读取
+MemoryHigh=150M
+MemoryMax=250M
+MemorySwapMax=100M
+TasksMax=64
+Nice=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# 只写人工打分和相机开关（labels/human/）
+ReadWritePaths=@HOME@/.local/share/yuuyake
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

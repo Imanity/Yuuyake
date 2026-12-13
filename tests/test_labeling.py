@@ -167,6 +167,9 @@ class LabelingTest(unittest.TestCase):
         )
         self.assertEqual(len(rec["frames"]), 6)
         self.assertNotIn("warning", rec)
+        run = labels.runs()[0]
+        self.assertEqual((run["labeled"], run["model"], run["tokens"]["output"]), (1, "claude-haiku-5-5", 400))
+        self.assertEqual(run["utilization_last"]["five_hour"], 0.1)
         again = vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after)
         self.assertEqual((again["todo"], len(fake.calls)), (0, 1))  # 已有标签不再调用
         other = vlm.LabelConfig(model="claude-sonnet-5-5")

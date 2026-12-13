@@ -8,12 +8,15 @@
 | `~/apps/yuuyake/bin/deploy.sh` | 部署脚本（仓库 `deploy/bin/deploy.sh` 的副本，部署时自动更新） |
 | `~/apps/yuuyake/.ops.lock` | 部署互斥锁 |
 | `~/Projects/Yuuyake` | 开发检出（Dashboard 的 `sourcePath`） |
-| `~/.local/share/yuuyake` | 数据：`raw/`、`index/frames.sqlite`、`state/status.json` |
+| `~/.local/share/yuuyake` | 数据：`raw/`、`index/frames.sqlite`、`state/status.json`、`derived/forecast/`、`labels/`（`vlm/` Claude 打分，`human/` 人工打分和相机开关） |
 | `~/.config/yuuyake/collector.env` | 可选环境变量（User-Agent 等），模板见 `deploy/collector.env.example` |
 | `yuuyake-collector.service` | 常驻采集，健康检查 `http://127.0.0.1:8790/health` |
 | `yuuyake-backfill.timer` / `.service` | 每天 22:30 JST 补采最近 2 天 |
 | `yuuyake-forecast.timer` / `.service` | 每天 01:00、13:00 JST 发布基线预报，存到 `derived/forecast/` |
 | `yuuyake-label.timer` / `.service` | 每天 23:40 JST 视觉大模型弱标签，调用 `~/.local/bin/claude`（部署用户已登录的 Claude Code，用订阅额度） |
+| `yuuyake-web.service` | 网页，只监听 `127.0.0.1:8797`，健康检查 `/api/health`；nginx 在 8082 端口做 TLS 并转发 |
+| `/etc/yuuyake/web.env` | 网页访问密钥 `YUUYAKE_WEB_KEY`（root 所有、0600），部署脚本首次生成，不打印 |
+| `/etc/nginx/conf.d/yuuyake.conf` | 8082 端口的 nginx 配置，由 `deploy/nginx/yuuyake-web.conf` 渲染 |
 
 VM：`ssh gcp`，Ubuntu 26.10，2 vCPU / 2 GB 内存，系统盘 19 GB（2026-12-13 剩约 11 GB），时区 UTC，Python 3.14。
 
@@ -26,7 +29,7 @@ VM：`ssh gcp`，Ubuntu 26.10，2 vCPU / 2 GB 内存，系统盘 19 GB（2026-12
 - Remote Dashboard：Yuuyake 卡片 →「部署」，填分支、标签或完整提交号（默认 `main`）。
 - SSH：`ssh gcp '~/apps/yuuyake/bin/deploy.sh main'`
 
-部署脚本依次：取指定版本 → 跑测试 → 编译字节码 → 同步 `deploy/systemd/` 下的单元并 `daemon-reload` → 重启采集服务、确保补采定时器启用 → 30 秒内健康检查通过 → 更新自身。任何一步失败都回到上一版本并重启。重启前会先清零 systemd 的启动计数，否则失败版本在等待期间被反复拉起、触发启动次数上限后，回滚的旧版本也起不来。2026-12-13 用一个启动即崩溃的版本做过回滚演练：第一次暴露了这个问题，修复后再演练通过。
+部署脚本依次：取指定版本 → 跑测试 → 编译字节码 → 没有网页访问密钥时生成一个 → 同步 `deploy/systemd/` 下的单元并 `daemon-reload` → 重启采集服务和网页、确保定时器启用 → 两个健康检查各在 30 秒内通过 → 更新自身。任何一步失败都回到上一版本并重启。重启前会先清零 systemd 的启动计数，否则失败版本在等待期间被反复拉起、触发启动次数上限后，回滚的旧版本也起不来。2026-12-13 用一个启动即崩溃的版本做过回滚演练：第一次暴露了这个问题，修复后再演练通过。
 
 ### 未推送时（或首次部署）用 bundle
 
@@ -110,6 +113,38 @@ journalctl -u yuuyake-label -n 30 --no-pager
 - 每轮回看最近 3 天。停得更久时，要在原图删除（30 天）前用 `label run --date ...` 手动补。
 - 标签在 `labels/vlm/<日期>.jsonl`，每行一个事件；失败的事件不落盘，下一轮自动重试。
 - Claude Code 的登录有到期时间（`claude auth status` 里的 `loginExpiresAt`）。过期后单元会连续失败，在 Dashboard 上显示；在 VM 上重新 `claude auth login` 即可。
+
+## 网页
+
+公开地址 `https://<VM 地址>:8082/`（GCP 防火墙已放行 8082）。页面、接口和登录的设计见 DESIGN「网页」。
+
+### 首次上线（一次性，需要 sudo）
+
+1. 部署两次。VM 上的旧部署脚本不认识新单元，第一次部署时会先把自己更新；第二次才会生成访问密钥、安装并启动 `yuuyake-web`：
+
+   ```sh
+   ~/apps/yuuyake/bin/deploy.sh main && ~/apps/yuuyake/bin/deploy.sh main
+   ```
+
+2. 装 nginx 配置，证书沿用 8081 端口那张 IP 证书（它的续期钩子会重载 nginx）：
+
+   ```sh
+   sudo grep -h 'ssl_certificate ' /etc/nginx/conf.d/*.conf      # 找到 8081 用的 /etc/letsencrypt/live/<证书名>
+   CERT_DIR=/etc/letsencrypt/live/<证书名>
+   sed "s|@CERT_DIR@|$CERT_DIR|" ~/apps/yuuyake/app/deploy/nginx/yuuyake-web.conf | sudo tee /etc/nginx/conf.d/yuuyake.conf > /dev/null
+   sudo nginx -t && sudo systemctl reload nginx
+   ```
+
+3. 在 Remote Dashboard 的登记里加上 `yuuyake-web.service`（与仓库的 `deploy/remote-dashboard/project.json` 对齐，做法同上文「接入 Remote Dashboard」，改完 `validate`）。
+4. 项目负责人查看访问密钥：`sudo cat /etc/yuuyake/web.env`，在网页右上角「登录」输入一次，这个浏览器一年内有效。
+
+### 日常
+
+- 状态和日志：`systemctl status yuuyake-web`、`journalctl -u yuuyake-web -n 50`；访问日志在 `/var/log/nginx/yuuyake.access.log`。
+- 检查：`curl -s http://127.0.0.1:8797/api/health`（本机），`curl -sI https://<VM 地址>:8082/`（外部）。
+- 换密钥：`sudo rm /etc/yuuyake/web.env` 后再部署一次；所有已登录的浏览器都要重新登录。
+- 人工打分和相机开关写在 `labels/human/`，和其他标签一样永久保留。
+- 内存：起步约 40 MB，推测存档缓存每年约增 50 MB（单元里 `MemoryMax=250M`）。
 
 ## 手动补采
 
@@ -198,3 +233,8 @@ YUUYAKE_DATA_DIR=~/.local/share/yuuyake PYTHONPATH=src python3 -m yuuyake collec
 | 日志出现 `invalid after 3 attempts` | 列表里有但取回的是占位图，偶发可忽略；同一台持续出现说明相机停机 |
 | 「采集循环停滞」 | `systemctl status yuuyake-collector`；进程卡住时 `sudo systemctl restart yuuyake-collector` |
 | 部署失败 | 任务日志里会写失败步骤，脚本已回到上一版本；本地修复后重新部署 |
+| 网页 502 | `yuuyake-web` 没在运行：`journalctl -u yuuyake-web -n 50` |
+| 登录提示「尝试次数过多」 | 同一 IP 10 分钟内输错 5 次，等 10 分钟 |
+| 打分提示「来源不正确」 | nginx 没把带端口的 Host 传过来，检查 `/etc/nginx/conf.d/yuuyake.conf` 里的 `proxy_set_header Host $http_host;` |
+| 登录提示「还没有配置访问密钥」 | `/etc/yuuyake/web.env` 不在或为空：再部署一次会生成 |
+| 地图没有底图 | 浏览器到国土地理院瓦片的请求被拦截；检查 CSP 的 `img-src` 和网络 |

@@ -22,3 +22,6 @@ dist/
 # 编辑器
 .vscode/
 .idea/
+
+# 本机预览配置（含本机路径）
+.claude/launch.json

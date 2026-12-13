@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-Yuuyake（夕焼け）：面向日本的朝霞 / 晚霞（火烧云）预测。路线是「物理模型 + 统计标定」，用公开相机的实况图做弱标签来标定和微调。当前处于阶段 0：采集气象厅火山监视相机在日出日落窗口内的图像。
+Yuuyake（夕焼け）：面向日本的朝霞 / 晚霞（火烧云）预测。路线是「物理模型 + 统计标定」，用公开相机的实况图做弱标签来标定和微调。当前：采集气象厅火山监视相机在日出日落窗口内的图像，每天发布基线推测并用 Claude 打分，网页（推测、回顾、看板）公开在 VM 的 8082 端口。
 
 | 文档 | 内容 |
 | --- | --- |
@@ -24,11 +24,13 @@ src/yuuyake/          Python 包（src 布局，部署时用 PYTHONPATH=src，�
   collector/          采集：窗口、常驻循环、补采、存储索引、健康检查
   forecast/           预报：模式选运行规则、Open-Meteo 客户端、基线指数 v0、发布与存档、评估
   labeling/           标注：视觉大模型弱标签（经 VM 上的 Claude Code 调用）
+  web/                网页后端：只读接口、登录、人工打分（标准库 http.server）
   viz/ glowindex/     后续阶段（目前只有模块说明）
   solar.py catalog.py httpclient.py jpeg.py settings.py timeutil.py cli.py
 config/collector.toml 采集器配置
 config/forecast.toml  预报发布配置（模式、取点距离）
 config/labeling.toml  弱标签配置（模型、思考深度、每事件帧数）
+web/                  网页前端：原生 JS 模块 + Leaflet（vendor/），无构建步骤
 config/cameras/       相机目录：<source>.json 由脚本生成勿手改；<source>_overrides.json 人工维护
 deploy/               systemd 单元、部署脚本、Remote Dashboard 登记片段
 tests/                unittest 测试（不访问网络）
@@ -53,6 +55,14 @@ docs/                 规划、设计、进度、运维与调研文档
 - 对公众发布预报前，先确认是否需要《気象業務法》第 17 条的予報業務許可（见 roadmap 文档「法律」一节）。
 - Open-Meteo：免费层只限非商业，每天 10,000 次调用（每个坐标算 1 次）；对外展示注明「Weather data by Open-Meteo.com」。新增调用前先估算次数（`forecast issue --dry-run`），细节见 [forecast-data-sources.md](docs/research/forecast-data-sources.md)。
 - 标注通过 VM 上已登录的 Claude Code（`claude -p`）调用，用的是项目负责人的 Claude 订阅额度，和项目负责人自己的使用共用。换模型、提高思考深度、调高 `max_utilization` 或扩大范围前先问项目负责人；不读取、不复制、不记录 Claude Code 的登录凭据，也不改用 API key。
+
+## 公开网页
+
+- 网页是公网公开的。页面上一律说「推测」「火烧云指数」，不说「预报」；声明这是给摄影用的趣味推测，不是天气预报、不提供气象信息；不展示原始云量等气象数值。
+- 每个页面都要有三处署名：「出典：気象庁ホームページ（監視カメラ画像）」「Weather data by Open-Meteo.com」「地図：国土地理院」。
+- 加广告、订阅、推送或面向更多用户推广之前，先确认予報業務許可（PLAN 阶段 6）。
+- 只有登录后才能写（人工打分、相机开关）；访问密钥只在 VM 的 `/etc/yuuyake/web.env`，不打印、不进仓库、不进日志。
+- 前端不引入外部 CDN 和统计脚本；新增外部请求要先更新 CSP 并写进 DESIGN「网页」。
 
 ## 数据
 

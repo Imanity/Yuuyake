@@ -2,9 +2,10 @@
 
 面向日本的朝霞 / 晚霞（火烧云）预测。路线是「物理光线追踪 + 统计标定」，并用公开相机的实况图做弱标签来标定和微调。
 
-当前阶段：**数据采集 + 基线预报**。
+当前阶段：**数据采集 + 基线推测 + 可视化**。
 - 采集器在每台气象厅火山监视相机所在地的日出、日落前后窗口内，每分钟轮询一次，存下上游产生的每一帧（上游每 2 分钟一帧）；
-- 每天两次发布基线预报（气象厅 MSM 和 ECMWF 的分层云量 + 日光路径），永久存档，以后与相机实况标签对齐评估；
+- 每天两次发布基线推测（气象厅 MSM 和 ECMWF 的分层云量 + 日光路径），永久存档；每天用 Claude 给相机画面打分，作为实况与推测对比；
+- 网页（推测、回顾、看板、说明）公开在 VM 的 8082 端口。它是给摄影爱好者的趣味推测，**不是天气预报**；
 - 都部署在 GCP VM 上，由 Remote Dashboard 监控。
 
 ## 快速开始
@@ -24,6 +25,7 @@ python -m yuuyake forecast issue --camera 31401   # 发布一次预报（调用 
 python -m yuuyake forecast show                   # 查看最近一次发布
 python -m yuuyake label run --dry-run             # 待标注的事件数（不调用 Claude）
 python -m yuuyake label show --date 2026-12-12    # 某天的弱标签
+python -m yuuyake web serve                       # 网页 http://127.0.0.1:8797（读 YUUYAKE_DATA_DIR 下的数据）
 python -m unittest discover -s tests -t tests     # 测试（不访问网络）
 ```
 
@@ -43,3 +45,5 @@ python -m unittest discover -s tests -t tests     # 测试（不访问网络）
 相机图像：出典：気象庁ホームページ（[監視カメラ画像](https://www.data.jma.go.jp/vois/data/obs/volcam/volcam.php)），依《公共データ利用規約（第1.0版）》使用。图像和派生数据不包含在本仓库中。
 
 数值预报：Weather data by [Open-Meteo.com](https://open-meteo.com/)（CC BY 4.0），模式来自气象厅 MSM、ECMWF IFS。
+
+地图：地図：[国土地理院](https://maps.gsi.go.jp/development/ichiran.html)（淡色地図）。网页里的 [Leaflet](https://leafletjs.com/) 1.9.4 放在 `web/vendor/leaflet/`（BSD-2-Clause，许可证同目录）。

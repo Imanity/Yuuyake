@@ -43,6 +43,29 @@ class DeployFilesTest(unittest.TestCase):
         self.assertTrue(text.startswith("#!/bin/bash\n"))
         self.assertNotIn("\r", text)
         self.assertIn("set -Eeuo pipefail", text)
+        self.assertNotIn("set -x", text)
+
+    def test_web_key_is_generated_but_never_printed(self):
+        text = (DEPLOY / "bin" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn("WEB_ENV=/etc/yuuyake/web.env", text)
+        gen = [line for line in text.splitlines() if "secrets." in line]
+        self.assertEqual(len(gen), 1)
+        self.assertRegex(gen[0], r'\| sudo tee "\$WEB_ENV" > /dev/null$')
+        self.assertIn('sudo install -m 0600 -o root -g root /dev/null "$WEB_ENV"', text)
+        unit = (DEPLOY / "systemd" / "yuuyake-web.service").read_text(encoding="utf-8")
+        self.assertIn("EnvironmentFile=-/etc/yuuyake/web.env", unit)
+        self.assertIn("--host 127.0.0.1 --port 8797", unit)
+        self.assertIn("WEB_HEALTH=http://127.0.0.1:8797/api/health", text)
+
+    def test_nginx_template(self):
+        text = (DEPLOY / "nginx" / "yuuyake-web.conf").read_text(encoding="utf-8")
+        self.assertNotIn("\r", text)
+        self.assertIn("listen 8082 ssl;", text)
+        self.assertIn("proxy_pass http://127.0.0.1:8797;", text)
+        self.assertIn("proxy_set_header X-Real-IP $remote_addr;", text)
+        self.assertIn("proxy_set_header Host $http_host;", text)  # 写接口核对 Origin 与带端口的 Host
+        self.assertIn("ssl_certificate @CERT_DIR@/fullchain.pem;", text)
+        self.assertIsNone(re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b(?<!127\.0\.0\.1)", text), "模板里不应写 VM 的公网地址")
 
 
 if __name__ == "__main__":

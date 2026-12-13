@@ -407,6 +407,20 @@ class LabelStore:
         with self.path(rec["event_date"]).open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+    @property
+    def runs_path(self) -> Path:
+        return self.root / "runs.jsonl"
+
+    def add_run(self, rec: dict) -> None:
+        """每轮一行：事件数、token、订阅占用（看板的「每日 Claude 额度」用）。"""
+        with self.runs_path.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def runs(self) -> list[dict]:
+        if not self.runs_path.exists():
+            return []
+        return [json.loads(line) for line in self.runs_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
 
 def recent_days(now: datetime, n: int) -> list[str]:
     """最近 n 个 JST 日期，旧的在前（离删除最近的先标）。"""
@@ -473,6 +487,9 @@ def run_labels(
     }
     if dry_run:
         return out
+    started = utcnow()
+    first_util: dict = {}
+    tokens = {"input": 0, "output": 0}
     streak = 0
     for ev in todo[:cap]:
         try:
@@ -491,6 +508,10 @@ def run_labels(
             continue
         streak = 0
         labels.add(_record(ev, cfg, reply))
+        first_util = first_util or reply.utilization
+        u = reply.usage
+        tokens["input"] += u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+        tokens["output"] += u.get("output_tokens", 0)
         out["labeled"] += 1
         out["cost_usd_equiv"] += reply.cost_usd or 0.0
         out["utilization"] = reply.utilization
@@ -503,5 +524,23 @@ def run_labels(
         if len(todo) > cap:
             out["stopped"] = f"reached max_events {cap}"
     out["cost_usd_equiv"] = round(out["cost_usd_equiv"], 4)
+    if out["labeled"] or out["failed"]:
+        labels.add_run(
+            {
+                "started_utc": iso_utc(started),
+                "finished_utc": iso_utc(utcnow()),
+                "model": cfg.model,
+                "effort": cfg.effort,
+                "prompt_version": PROMPT_VERSION,
+                "todo": len(todo),
+                "labeled": out["labeled"],
+                "failed": out["failed"],
+                "stopped": out["stopped"],
+                "tokens": tokens,
+                "cost_usd_equiv": out["cost_usd_equiv"],
+                "utilization_first": first_util,
+                "utilization_last": out["utilization"],
+            }
+        )
     log.info("label: %d labeled, %d failed, %d todo (%s)", out["labeled"], out["failed"], len(todo), out["stopped"] or "done")
     return out

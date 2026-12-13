@@ -13,6 +13,7 @@
   forecast evaluate  按事件对齐预报存档与标签，比较各方法的成绩
   label run          用 Claude Code（订阅）给最近几天未标注的事件打分（定时任务）
   label show         查看某天的标签
+  web serve          网页（推测、回顾、看板），默认 127.0.0.1:8797
   windows            查看某天各相机的采集窗口
   status             查询运行中采集器的健康状态
 """
@@ -313,6 +314,22 @@ def cmd_label_show(args, settings: Settings) -> int:
     return 0
 
 
+def cmd_web_serve(args, settings: Settings) -> int:
+    from yuuyake.collector.status import _revision
+    from yuuyake.labeling.vlm import load_label_config
+    from yuuyake.settings import REPO_ROOT
+    from yuuyake.web.app import App, serve
+    from yuuyake.web.auth import Auth
+    from yuuyake.web.repo import Repo
+
+    repo = Repo(settings, _cameras(settings), label_model=load_label_config().model)
+    auth = Auth(os.environ.get("YUUYAKE_WEB_KEY"), secure=os.environ.get("YUUYAKE_WEB_INSECURE_COOKIE") != "1")
+    if not auth.enabled:
+        logging.getLogger("yuuyake.web").warning("web: YUUYAKE_WEB_KEY 未设置，人工打分的登录不可用")
+    serve(App(repo, auth, REPO_ROOT / "web", _revision()), args.host, args.port)
+    return 0
+
+
 def cmd_windows(args, settings: Settings) -> int:
     from yuuyake.collector.windows import windows_for
 
@@ -416,6 +433,12 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--model", help="只看这个模型的标签")
     ls.add_argument("--top", type=int, default=20)
     ls.set_defaults(func=cmd_label_show)
+
+    wb = sub.add_parser("web", help="网页").add_subparsers(dest="sub", required=True)
+    ws = wb.add_parser("serve", help="启动网页服务")
+    ws.add_argument("--host", default="127.0.0.1")
+    ws.add_argument("--port", type=int, default=8797)
+    ws.set_defaults(func=cmd_web_serve)
 
     win = sub.add_parser("windows", help="查看采集窗口")
     win.add_argument("--date", help="YYYY-MM-DD（JST），默认今天")
