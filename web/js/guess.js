@@ -132,12 +132,15 @@ export async function mount(root, params, nav) {
       ),
     );
     const good = grp ? grp.events.filter((e) => (gradeOf(e) ?? 0) >= 2).length : 0;
+    const missing = grp && !grp.events.some((e) => gradeOf(e) !== null && gradeOf(e) !== undefined);
     return el(
       "section.controls",
       el("div.head", el("div", el("h2", "火烧云推测"), el("p.small.muted", guess.issued_utc ? `${jstDayTime(guess.issued_utc)} 更新 · 下次 ${jstTime(guess.next_issue_utc)}` : "还没有发布过推测"))),
       chips,
       groups.length ? comboPicker(meta, state.combo, setCombo) : null,
-      grp
+      grp && missing
+        ? el("p.small", `这次发布没有「${comboName(meta, state.combo)}」的推测（新加的方法从下一次发布开始才有，或这次没取到数据），请换一种看看。`)
+        : grp
         ? el(
             "p.small",
             `${eventLabel(grp.event_date, grp.event)}，按「${comboName(meta, state.combo)}」，${grp.events.length} 处里 `,
