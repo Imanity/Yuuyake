@@ -58,8 +58,11 @@ Fields:
 
 
 def eligibility(rec: dict | None) -> dict:
-    """档案 → {eligible, reasons}。没有档案时视为参与（reasons 为空，eligible 为 None）。"""
-    if not rec or not rec.get("profile"):
+    """档案 → {eligible, reasons}。没有档案、或档案的置信度是 low 时不下结论（eligible 为 None，照常参与）。
+
+    置信度 low 多半是抽到的帧都在雾里或全黑，Claude 其实没看清这台相机，不能据此排除。
+    """
+    if not rec or not rec.get("profile") or rec["profile"].get("confidence") == "low":
         return {"eligible": None, "reasons": []}
     p = rec["profile"]
     reasons = []
@@ -115,17 +118,18 @@ def included(camera_id: str, profiles: dict[str, dict], flags: dict[str, dict]) 
 
 
 def _good_label_keys(labels: LabelStore, days: set[str], camera_id: str) -> tuple[set, set]:
-    good, bad = set(), set()
+    """按每个事件最后写入的标签分成能看清 / 看不清（重标后旧版的「能看清」不再算数）。"""
+    latest: dict[tuple, dict] = {}
     for day in days:
         for r in labels.records(day):
-            if r.get("camera_id") != camera_id or not r.get("label"):
-                continue
-            lab = r["label"]
-            key = (r["event_date"], r["event"])
-            if lab.get("usable") and not set(lab.get("issues") or []) & BLOCKING_ISSUES:
-                good.add(key)
-            else:
-                bad.add(key)
+            if r.get("camera_id") == camera_id and r.get("label"):
+                latest[(r["event_date"], r["event"])] = r["label"]
+    good, bad = set(), set()
+    for key, lab in latest.items():
+        if lab.get("usable") and not set(lab.get("issues") or []) & BLOCKING_ISSUES:
+            good.add(key)
+        else:
+            bad.add(key)
     return good, bad
 
 

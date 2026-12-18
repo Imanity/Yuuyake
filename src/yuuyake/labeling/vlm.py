@@ -21,6 +21,10 @@
 - 加上染色云占比、颜色强度、云量三个数值，等级以外还能做细的比较、核对气象模型的云量；
 - 写入前用 ``normalize_label`` 做一致性校验：挡住画面的问题一律不可用，等级等于逐帧最大值，
   改动记在 ``fixes``，解决不了的矛盾记在 ``warnings``。
+
+v2.1（2026-12-18）：字段不变，只改「相机在雾里」和「有霾」的措辞。v2 试标时 Haiku 把相机泡在云里、
+整幅灰色看不到地形的画面记成「有霾、可用」（雾的比例从 v1 的 17% 掉到 4%），改为按能不能看到
+远处的山脊、地平线或云底来区分：看不到就是相机在雾里，近处清楚、只是远处发白才是霾。
 """
 
 from __future__ import annotations
@@ -43,7 +47,7 @@ from yuuyake.timeutil import JST, iso_utc, parse_iso_utc, utcnow
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "glow-rubric-v2"
+PROMPT_VERSION = "glow-rubric-v2.1"
 
 ISSUES = [
     "night_or_infrared",
@@ -121,13 +125,15 @@ Grade (peak over the frames, judged over the part of the sky the camera shows):
 3 - strong: vivid orange, red or pink over a large part of the clouds (roughly 30-60% of the visible sky).
 4 - spectacular: intense red, magenta or deep orange over most of the visible cloudy sky (over 60%).
 
-usable: could glow be seen in these frames if it happened? Set usable false when any of these hides the sky for the whole event: night_or_infrared (monochrome or night image), fog_or_cloud_at_camera (the camera itself is inside fog or cloud, the view is white or gray up close), drops_or_snow_on_lens (drops, snow or frost blur most of the view), little_or_no_sky (the image shows almost no sky, e.g. a crater close-up). If at least one frame shows enough sky clearly, the event is usable; list the problems of the other frames as issues anyway. When usable is false, set grade 0, all per_frame_grade 0, peak_frame -1, colored_cloud_pct 0 and color_intensity 0.
+usable: could glow be seen in these frames if it happened? Set usable false when any of these hides the sky for the whole event: night_or_infrared (monochrome or night image), fog_or_cloud_at_camera (the camera itself is inside fog or cloud, see below), drops_or_snow_on_lens (drops, snow or frost blur most of the view), little_or_no_sky (the image shows almost no sky, e.g. a crater close-up). If at least one frame shows enough sky clearly, the event is usable; list the problems of the other frames as issues anyway. When usable is false, set grade 0, all per_frame_grade 0, peak_frame -1, colored_cloud_pct 0 and color_intensity 0.
+
+Fog at the camera, haze, or overcast? These cameras sit on volcano slopes and summits and are often inside cloud. If a frame is an almost featureless white or gray field, or you cannot see beyond the nearest rocks, slope or plants (no ridge line, horizon, distant terrain or cloud base), the camera is inside fog or cloud: that is fog_or_cloud_at_camera, not haze and not overcast. Haze means the nearby terrain is sharp and only distant ridges, the horizon or the sky look milky. Gray overcast means a cloud layer is seen above clearly visible terrain or horizon.
 
 issues: every problem you see, even when the event is still usable. Use only these values:
 - night_or_infrared, fog_or_cloud_at_camera, drops_or_snow_on_lens, little_or_no_sky: as above; list them only when they hide the sky for the whole event, otherwise describe the partial problem with the values below;
 - too_dark: some frames too dark to judge colors;
 - overexposed_or_sun_glare: washed-out sky or strong glare;
-- haze_or_poor_visibility: haze, mist or fog patches below or in the distance, low contrast, but the camera is not inside the fog;
+- haze_or_poor_visibility: nearby terrain is clear, but distant ridges, the horizon or the sky look milky or low in contrast, or fog patches lie below or in the distance; not for a featureless view (fog at the camera) and not for plain overcast;
 - blurry_or_low_quality: out of focus, heavy compression, smears or low resolution;
 - camera_moved_or_zoomed: the view changes between frames.
 Plain overcast or clear sky is not an issue: leave issues empty.

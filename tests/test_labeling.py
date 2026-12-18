@@ -331,6 +331,13 @@ class ProfileTest(unittest.TestCase):
         # 能看清的 12/12 优先，其次没有标签的 12/14、12/13（新的在前），雾里的 12/15 落选
         self.assertEqual([f["event_date"] for f in frames], ["2026-12-12", "2026-12-13", "2026-12-14"])
         self.assertTrue(all(f["sun_elev_deg"] == 3.0 for f in frames))
+        # 以最后写入的标签为准：12/12 重标成「在雾里」后落选，12/15 重标成能看清后入选
+        labels.add({"camera_id": self.cam.id, "event_date": "2026-12-12", "event": "sunset", "model": "m",
+                    "label": {"usable": False, "issues": ["fog_or_cloud_at_camera"]}})
+        labels.add({"camera_id": self.cam.id, "event_date": "2026-12-15", "event": "sunset", "model": "m",
+                    "label": {"usable": True, "issues": []}})
+        frames = profile.profile_frames(self.store, labels, self.cam)
+        self.assertEqual([f["event_date"] for f in frames], ["2026-12-13", "2026-12-14", "2026-12-15"])
 
     def test_run_profiles_and_eligibility(self):
         from yuuyake.labeling import profile
@@ -357,6 +364,10 @@ class ProfileTest(unittest.TestCase):
         bad = {"profile": {**PROFILE, "sky_pct": 10, "view": "telephoto"}}
         self.assertEqual(profile.eligibility(bad), {"eligible": False, "reasons": ["little_sky", "telephoto"]})
         self.assertEqual(profile.eligibility(None)["eligible"], None)
+        # 置信度 low 不下结论，照常参与
+        unsure = {"profile": {**PROFILE, "sky_pct": 0, "image_quality": "poor", "confidence": "low"}}
+        self.assertEqual(profile.eligibility(unsure), {"eligible": None, "reasons": []})
+        self.assertTrue(profile.included("u", {"u": unsure}, {}))
         profiles = {"a": bad, "b": rec}
         self.assertFalse(profile.included("a", profiles, {}))
         self.assertTrue(profile.included("a", profiles, {"a": {"include": True}}))  # 手动开关优先

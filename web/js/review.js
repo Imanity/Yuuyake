@@ -309,7 +309,11 @@ export async function mount(root, params, nav) {
               [
                 cam.volcano,
                 FACING[cam.facing] ? `相机${FACING[cam.facing]}${cam.facing_confidence === "confirmed" ? "" : "（推算）"}` : null,
-                cam.profile ? `天空约 ${cam.profile.sky_pct}% · ${VIEW_NAMES[cam.profile.view] || cam.profile.view}` : null,
+                cam.profile?.unsure
+                  ? "相机档案没看清（抽到的画面在雾里或太暗）"
+                  : cam.profile
+                    ? `天空约 ${cam.profile.sky_pct}% · ${VIEW_NAMES[cam.profile.view] || cam.profile.view}`
+                    : null,
                 excludeReason(cam) ? `不计入准确度（${excludeReason(cam)}）` : null,
               ]
                 .filter(Boolean)

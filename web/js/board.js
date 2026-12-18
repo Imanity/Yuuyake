@@ -378,7 +378,7 @@ export async function mount(root, params, nav) {
                 el("td", el("a", { href: `#/review?camera=${encodeURIComponent(c.id)}` }, c.name)),
                 el("td", FACING[c.facing] || "—", c.facing && c.facing_confidence !== "confirmed" ? el("span.muted", "？") : null),
                 el("td.num", c.profile?.sky_pct == null ? "—" : `${c.profile.sky_pct}%`),
-                el("td", c.profile ? VIEW_NAMES[c.profile.view] || c.profile.view : "—"),
+                el("td", c.profile?.unsure ? el("span.muted", "没看清") : c.profile ? VIEW_NAMES[c.profile.view] || c.profile.view : "—"),
                 el("td.num", c.labeled),
                 el("td.num", rate(c.usable_rate)),
                 el("td.num", rate(c.frozen_rate)),

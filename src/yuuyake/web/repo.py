@@ -342,6 +342,8 @@ class Repo:
         if not rec:
             return None
         p = rec["profile"]
+        if p.get("confidence") == "low":  # 抽到的帧没看清，猜测值不展示
+            return {"unsure": True, "notes": p.get("notes"), **camprofile.eligibility(rec)}
         return {
             **{k: p.get(k) for k in ("sky_pct", "view", "horizon_visible", "image_quality", "notes")},
             **camprofile.eligibility(rec),

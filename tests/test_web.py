@@ -354,6 +354,8 @@ class WebTest(unittest.TestCase):
     def test_camera_profile_excludes_unless_flag(self):
         with (self.data / "labels" / "vlm" / "profiles.jsonl").open("w", encoding="utf-8") as f:
             f.write(json.dumps({"camera_id": self.fuji.id, "profile": {"sky_pct": 8, "view": "telephoto", "image_quality": "fair", "horizon_visible": False, "notes": "crater"}}) + "\n")
+            # 置信度 low：不下结论，照常参与，网页上不展示猜测值
+            f.write(json.dumps({"camera_id": self.aso.id, "profile": {"sky_pct": 0, "view": "telephoto", "image_quality": "poor", "horizon_visible": False, "confidence": "low", "notes": "all fog"}}) + "\n")
         _, b = self.get("/api/board")
         self.assertEqual(b["accuracy"]["day-ahead"]["n"], 0)
         _, cams = self.get("/api/cameras")
@@ -361,7 +363,8 @@ class WebTest(unittest.TestCase):
         self.assertEqual((fuji["include"], fuji["include_manual"]), (False, False))
         self.assertEqual((fuji["profile"]["sky_pct"], fuji["profile"]["reasons"]), (8, ["little_sky", "telephoto"]))
         aso = next(c for c in cams["cameras"] if c["id"] == self.aso.id)
-        self.assertEqual((aso["include"], aso["profile"]), (True, None))
+        self.assertEqual((aso["include"], aso["profile"]["unsure"], aso["profile"]["eligible"]), (True, True, None))
+        self.assertNotIn("sky_pct", aso["profile"])
         cookie = self.login()
         self.post("/api/camera-flag", {"camera": self.fuji.id, "include": True, "note": ""}, cookie)
         self.repo._board_cache = None
