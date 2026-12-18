@@ -4,11 +4,15 @@
 - 每个事件取一次发布：在指定时效区间内、离事件最近的那次（same-day: 0–12 小时，day-ahead: 12–36 小时）；
   同一发布时刻有原始和重做两份存档时取一份（issue.best_per_issue）；
 - 方法：``方法.气象模型``（yuuyake.jma_msm、…、sunsetglow.avg），加上只看云量的 naive.avg，见 methods.flat；
-- 标签：视觉大模型标签里 ``usable`` 为真的；同一事件有多个模型的标签时，按 ``--label-model`` 选一个；
+- 标签：视觉大模型标签，同一事件取最后写入的一条（重标后以新手册为准），只用 ``usable`` 为真的；
+  同一事件有多个模型的标签时，按 ``--label-model`` 选一个；
+- 相机：默认只用参与统计的相机（网页上的手动开关优先，其次相机档案，见 labeling.profile），
+  ``--all-cameras`` 时全用；
 - 指标：
   - Spearman：各方法自己的指数与 0–4 级标签的秩相关（各方法刻度不同，只比排序）；
-  - AUC：区分「≥2 级」与「<2 级」的能力；
-  - MAE：换算成 0–4 级后与标签的平均绝对误差；
+  - AUC：区分「≥1 级」与「0 级」、「≥2 级」与「<2 级」的能力（0.5 = 随机）；
+  - MAE：换算成 0–4 级后与标签的平均绝对误差，和「永远说 0 级」的误差并列（大多数事件是 0 级，
+    只看 MAE 会让总说 0 的方法显得最好）；
   - 以及样本数、标签里 ≥2 级的比例（基础率）。
 同一天气系统下的相机高度相关，有效样本远少于事件数；这里先报点估计，置信区间以后按日期分组自助法补上。
 """
@@ -21,20 +25,23 @@ from pathlib import Path
 
 from yuuyake.forecast.issue import load_archives
 from yuuyake.forecast.methods import flat
+from yuuyake.labeling import profile
 
 LEADS = {"same-day": (0.0, 12.0), "day-ahead": (12.0, 36.0)}
 
 
 def load_labels(data_dir: Path, model: str | None = None) -> dict[tuple, dict]:
+    """每个事件最后写入的标签（不管能不能用）。"""
     root = Path(data_dir) / "labels" / "vlm"
     out: dict[tuple, dict] = {}
     if not root.exists():
         return out
     for path in sorted(root.glob("[0-9]*.jsonl")):
         for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
             rec = json.loads(line)
-            label = rec.get("label")
-            if not label or not label.get("usable") or (model and rec["model"] != model):
+            if not rec.get("label") or (model and rec["model"] != model):
                 continue
             out[(rec["camera_id"], rec["event_date"], rec["event"])] = rec  # 同键后写的覆盖先写的
     return out
@@ -93,8 +100,16 @@ def auc(scores: list[float], positive: list[bool]) -> float | None:
     return round((rank_pos - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg)), 3)
 
 
-def evaluate(data_dir: Path, lead: str = "day-ahead", label_model: str | None = None) -> dict:
-    labels = load_labels(data_dir, label_model)
+def evaluate(data_dir: Path, lead: str = "day-ahead", label_model: str | None = None, all_cameras: bool = False) -> dict:
+    latest = load_labels(data_dir, label_model)
+    profiles = profile.ProfileStore(data_dir).latest()
+    flags = profile.load_human_flags(data_dir)
+    unusable = sum(1 for r in latest.values() if not r["label"].get("usable"))
+    labels = {k: r for k, r in latest.items() if r["label"].get("usable")}
+    excluded = set()
+    if not all_cameras:
+        excluded = {k for k in labels if not profile.included(k[0], profiles, flags)}
+        labels = {k: r for k, r in labels.items() if k not in excluded}
     forecasts = load_forecasts(data_dir, lead)
     keys = sorted(set(labels) & set(forecasts))
     by_method: dict[str, list[tuple]] = defaultdict(list)
@@ -110,17 +125,24 @@ def evaluate(data_dir: Path, lead: str = "day-ahead", label_model: str | None = 
         methods[method] = {
             "n": len(rows),
             "spearman": spearman(xs, ys),
+            "auc_grade_ge1": auc(xs, [y >= 1 for y in ys]),
             "auc_grade_ge2": auc(xs, [y >= 2 for y in ys]),
             "mae_grade": round(sum(abs(r[1] - r[2]) for r in graded) / len(graded), 3) if graded else None,
+            "mae_always_0": round(sum(r[2] for r in graded) / len(graded), 3) if graded else None,
         }
     grades = [labels[k]["label"]["grade"] for k in keys]
     return {
         "lead": lead,
         "label_model": label_model,
+        "all_cameras": all_cameras,
+        "events_unusable": unusable,
+        "events_excluded_camera": len(excluded),
+        "cameras_excluded": sorted({k[0] for k in excluded}),
         "events_labeled": len(labels),
         "events_forecast": len(forecasts),
         "events_matched": len(keys),
         "days": len({k[1] for k in keys}),
+        "base_rate_grade_ge1": round(sum(g >= 1 for g in grades) / len(grades), 3) if grades else None,
         "base_rate_grade_ge2": round(sum(g >= 2 for g in grades) / len(grades), 3) if grades else None,
         "methods": methods,
     }

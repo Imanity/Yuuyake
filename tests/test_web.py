@@ -351,6 +351,40 @@ class WebTest(unittest.TestCase):
         _, ev = self.get(f"/api/event?camera={self.fuji.id}&date=2026-12-12&event=sunset")
         self.assertEqual(ev["truth"], {"grade": None, "source": "human", "usable": False})
 
+    def test_camera_profile_excludes_unless_flag(self):
+        with (self.data / "labels" / "vlm" / "profiles.jsonl").open("w", encoding="utf-8") as f:
+            f.write(json.dumps({"camera_id": self.fuji.id, "profile": {"sky_pct": 8, "view": "telephoto", "image_quality": "fair", "horizon_visible": False, "notes": "crater"}}) + "\n")
+        _, b = self.get("/api/board")
+        self.assertEqual(b["accuracy"]["day-ahead"]["n"], 0)
+        _, cams = self.get("/api/cameras")
+        fuji = next(c for c in cams["cameras"] if c["id"] == self.fuji.id)
+        self.assertEqual((fuji["include"], fuji["include_manual"]), (False, False))
+        self.assertEqual((fuji["profile"]["sky_pct"], fuji["profile"]["reasons"]), (8, ["little_sky", "telephoto"]))
+        aso = next(c for c in cams["cameras"] if c["id"] == self.aso.id)
+        self.assertEqual((aso["include"], aso["profile"]), (True, None))
+        cookie = self.login()
+        self.post("/api/camera-flag", {"camera": self.fuji.id, "include": True, "note": ""}, cookie)
+        self.repo._board_cache = None
+        _, b = self.get("/api/board")
+        self.assertEqual(b["accuracy"]["day-ahead"]["n"], 1)
+        _, cams = self.get("/api/cameras")
+        self.assertTrue(next(c for c in cams["cameras"] if c["id"] == self.fuji.id)["include_manual"])
+
+    def test_event_payload_v2_label_fields(self):
+        labels = vlm.LabelStore(self.data)
+        label = {"usable": True, "grade": 2, "per_frame_grade": [0, 2, 1, 0, 0, 0], "peak_frame": 1, "issues": ["haze_or_poor_visibility"],
+                 "colored_cloud_pct": 20, "color_intensity": 2, "cloud_cover_pct": 60, "cloud_types": [], "terrain_alpenglow": False,
+                 "confidence": "medium", "notes": "pink altocumulus"}  # fmt: skip
+        labels.add({"camera_id": self.fuji.id, "event_date": "2026-12-12", "event": "sunset", "model": "claude-haiku-5-5",
+                    "prompt_version": "glow-rubric-v2", "frames": [], "created_utc": "2026-12-13T14:40:00Z", "label": label,
+                    "fixes": ["grade 1 -> 2 (max of per_frame_grade)"]})  # fmt: skip
+        _, d = self.get(f"/api/event?camera={self.fuji.id}&date=2026-12-12&event=sunset")
+        c = d["claude"]
+        self.assertEqual((c["grade"], c["colored_cloud_pct"], c["cloud_cover_pct"], c["prompt_version"]), (2, 20, 60, "glow-rubric-v2"))
+        self.assertEqual(c["fixes"], ["grade 1 -> 2 (max of per_frame_grade)"])
+        self.assertNotIn("colored_cloud_share", c)
+        self.assertEqual(d["truth"]["grade"], 2)  # 重标后以后写的为准
+
     def test_camera_flag_excludes_from_accuracy(self):
         cookie = self.login()
         r, _ = self.post("/api/camera-flag", {"camera": self.fuji.id, "include": False, "note": "朝向不对"}, cookie)

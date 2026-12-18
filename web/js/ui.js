@@ -26,8 +26,20 @@ export const ISSUE_NAMES = {
   too_dark: "太暗",
   little_or_no_sky: "几乎看不到天空",
   camera_moved_or_zoomed: "相机转动或变焦",
+  haze_or_poor_visibility: "有霾或能见度差",
+  blurry_or_low_quality: "模糊或画质差",
   other: "其他",
 };
+export const VIEW_NAMES = { wide: "广角", normal: "普通", telephoto: "长焦" };
+export const PROFILE_REASONS = { little_sky: "天空太少", telephoto: "长焦", poor_quality: "画质差" };
+export const INTENSITY_NAMES = ["无", "淡或金色", "明显", "浓烈"];
+/** 相机为什么不参与统计（一句话），参与时返回 null。 */
+export function excludeReason(cam) {
+  if (cam.include) return null;
+  if (cam.include_manual) return "手动关掉";
+  const r = cam.profile?.reasons || [];
+  return r.length ? `相机档案：${r.map((x) => PROFILE_REASONS[x] || x).join("、")}` : null;
+}
 export const CONFIDENCE = { low: "把握不大", medium: "比较确定", high: "很确定" };
 export const LEAD_NAMES = { "day-ahead": "前一天推测", "same-day": "当天推测" };
 

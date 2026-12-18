@@ -4,12 +4,14 @@ import {
   FACING,
   ISSUE_NAMES,
   LEAD_NAMES,
+  VIEW_NAMES,
   api,
   clear,
   comboTable,
   dayLabel,
   el,
   errorBox,
+  excludeReason,
   hoverTip,
   invalidate,
   jstDayTime,
@@ -308,6 +310,8 @@ export async function mount(root, params, nav) {
     const cols = [
       ["name", "相机", (c) => c.name],
       ["facing", "朝向", (c) => c.facing || ""],
+      ["sky", "天空", (c) => c.profile?.sky_pct ?? -1],
+      ["view", "视野", (c) => c.profile?.view || ""],
       ["labeled", "打分次数", (c) => c.labeled],
       ["usable_rate", "能看清", (c) => c.usable_rate ?? -1],
       ["frozen_rate", "画面不更新", (c) => c.frozen_rate ?? -1],
@@ -335,7 +339,10 @@ export async function mount(root, params, nav) {
     return el(
       "section.card.wide",
       el("div.head", el("h2", `相机（${board.cameras.length} 台）`), search),
-      el("p.small.muted", "「能看清」是 Claude 认为画面可以判断的比例；「画面不更新」是连续相同帧的比例。朝向不对或长期看不清的相机，可以在回顾页关掉，不计入准确度。"),
+      el(
+        "p.small.muted",
+        "「天空」「视野」来自相机档案（Claude 看几张白天的画面判断一次）：天空不到两成、对着火口的长焦或画质太差的相机，默认不计入准确度。「能看清」是 Claude 认为当次画面可以判断的比例；「画面不更新」是连续相同帧的比例。登录后可以手动打开或关掉，手动设置优先于档案。",
+      ),
       el(
         "div.tablewrap",
         el(
@@ -346,7 +353,7 @@ export async function mount(root, params, nav) {
               "tr",
               cols.map(([k, name]) =>
                 el(
-                  "th.sortable" + (["labeled", "usable_rate", "frozen_rate", "mae"].includes(k) ? ".num" : ""),
+                  "th.sortable" + (["sky", "labeled", "usable_rate", "frozen_rate", "mae"].includes(k) ? ".num" : ""),
                   {
                     "aria-sort": state.sort === k ? (state.dir > 0 ? "ascending" : "descending") : null,
                     tabindex: 0,
@@ -370,11 +377,13 @@ export async function mount(root, params, nav) {
                 "tr" + (c.include ? "" : ".dim"),
                 el("td", el("a", { href: `#/review?camera=${encodeURIComponent(c.id)}` }, c.name)),
                 el("td", FACING[c.facing] || "—", c.facing && c.facing_confidence !== "confirmed" ? el("span.muted", "？") : null),
+                el("td.num", c.profile?.sky_pct == null ? "—" : `${c.profile.sky_pct}%`),
+                el("td", c.profile ? VIEW_NAMES[c.profile.view] || c.profile.view : "—"),
                 el("td.num", c.labeled),
                 el("td.num", rate(c.usable_rate)),
                 el("td.num", rate(c.frozen_rate)),
                 el("td.num", c.mae === null ? "—" : c.mae.toFixed(1)),
-                el("td", nav.auth.loggedIn ? includeToggle(c) : c.include ? "是" : "否"),
+                el("td", nav.auth.loggedIn ? includeToggle(c) : c.include ? "是" : "否", excludeReason(c) ? el("span.small.muted", ` ${excludeReason(c)}`) : null),
                 el("td", c.top_issues.map((i) => el("span.tag", ISSUE_NAMES[i] || i))),
               ),
             ),
@@ -390,6 +399,7 @@ export async function mount(root, params, nav) {
       try {
         await post("/api/camera-flag", { camera: c.id, include: box.checked, note: "" });
         c.include = box.checked;
+        c.include_manual = true;
         invalidate("/api/");
       } catch (err) {
         box.checked = !box.checked;

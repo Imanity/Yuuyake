@@ -63,12 +63,12 @@ class FakeRun:
 LABEL = {
     "usable": True,
     "issues": [],
-    "sky_visible": "half",
-    "sun_side_visible": True,
     "grade": 3,
     "per_frame_grade": [0, 1, 3, 3, 2, 1],
     "peak_frame": 2,
-    "colored_cloud_share": "30-60%",
+    "colored_cloud_pct": 40,
+    "color_intensity": 2,
+    "cloud_cover_pct": 70,
     "cloud_types": ["mid_altocumulus_altostratus"],
     "terrain_alpenglow": False,
     "confidence": "medium",
@@ -166,7 +166,8 @@ class LabelingTest(unittest.TestCase):
             (rec["backend"], rec["model_used"], rec["prompt_version"]), ("claude-code", "claude-haiku-5-5", vlm.PROMPT_VERSION)
         )
         self.assertEqual(len(rec["frames"]), 6)
-        self.assertNotIn("warning", rec)
+        self.assertNotIn("fixes", rec)
+        self.assertNotIn("warnings", rec)
         run = labels.runs()[0]
         self.assertEqual((run["labeled"], run["model"], run["tokens"]["output"]), (1, "claude-haiku-5-5", 400))
         self.assertEqual(run["utilization_last"]["five_hour"], 0.1)
@@ -176,6 +177,52 @@ class LabelingTest(unittest.TestCase):
         self.assertEqual(
             vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], other, now=self.after, dry_run=True)["todo"], 1
         )
+
+    def test_normalize_label(self):
+        lab, fixes, warnings = vlm.normalize_label(LABEL, 6)
+        self.assertEqual((lab, fixes, warnings), (LABEL, [], []))
+        # 挡住画面的问题 → 不可用，等级等清零
+        fog = {**LABEL, "issues": ["fog_or_cloud_at_camera", "too_dark"]}
+        lab, fixes, _ = vlm.normalize_label(fog, 6)
+        self.assertFalse(lab["usable"])
+        self.assertEqual((lab["grade"], lab["peak_frame"], lab["colored_cloud_pct"], lab["per_frame_grade"]), (0, -1, 0, [0] * 6))
+        self.assertIn("usable -> false (fog_or_cloud_at_camera)", fixes)
+        self.assertEqual(fog["usable"], True)  # 不改原对象
+        # 等级 = 逐帧最大值，峰值帧跟着走；百分比夹到 0–100
+        lab, fixes, _ = vlm.normalize_label({**LABEL, "grade": 2, "peak_frame": 0, "cloud_cover_pct": 120}, 6)
+        self.assertEqual((lab["grade"], lab["peak_frame"], lab["cloud_cover_pct"]), (3, 2, 100))
+        self.assertEqual(len(fixes), 3)
+        lab, fixes, _ = vlm.normalize_label({**LABEL, "per_frame_grade": [0] * 6, "colored_cloud_pct": 0}, 6)
+        self.assertEqual((lab["grade"], lab["peak_frame"]), (0, -1))
+        # 解决不了的矛盾只记下来
+        lab, fixes, warnings = vlm.normalize_label({**LABEL, "per_frame_grade": [0, 1, 1, 0, 0, 0], "grade": 1, "peak_frame": 1, "colored_cloud_pct": 0}, 6)
+        self.assertEqual((lab["grade"], fixes), (1, []))
+        self.assertEqual(warnings, ["grade 1 with colored_cloud_pct 0, color_intensity 2"])
+        _, _, warnings = vlm.normalize_label(LABEL, 5)
+        self.assertEqual(warnings, ["per_frame_grade has 6 items for 5 frames"])
+        # 写入前校验：存的是改好的标签，改动记在 fixes
+        self._frames(8)
+        runner, _ = self._runner(stream(fog))
+        labels = vlm.LabelStore(self.data)
+        vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after)
+        rec = labels.records("2026-12-12")[0]
+        self.assertFalse(rec["label"]["usable"])
+        self.assertTrue(rec["fixes"])
+
+    def test_old_rubric_labels_are_kept_unless_relabel(self):
+        self._frames(8)
+        labels = vlm.LabelStore(self.data)
+        labels.add({"camera_id": self.cam.id, "event_date": "2026-12-12", "event": "sunset", "model": self.cfg.model,
+                    "prompt_version": "glow-rubric-v1", "label": {"usable": True, "grade": 1}})  # fmt: skip
+        runner, fake = self._runner(stream(LABEL))
+        out = vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after)
+        self.assertEqual((out["todo"], len(fake.calls)), (0, 0))
+        out = vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after, relabel=True)
+        self.assertEqual((out["todo"], out["labeled"]), (1, 1))
+        recs = labels.records("2026-12-12")
+        self.assertEqual([r["prompt_version"] for r in recs], ["glow-rubric-v1", vlm.PROMPT_VERSION])
+        again = vlm.run_labels(runner, self.store, labels, [self.cam], ["2026-12-12"], self.cfg, now=self.after, relabel=True)
+        self.assertEqual(again["todo"], 0)
 
     def test_parse_errors_and_limits(self):
         with self.assertRaises(vlm.UsageLimited):
@@ -242,6 +289,79 @@ class LabelingTest(unittest.TestCase):
         self.assertEqual((cfg.model, cfg.frames_per_event, cfg.lookback_days), ("claude-haiku-5-5", 6, 3))
         cfg = vlm.load_label_config(ROOT / "config" / "labeling.toml", env={"YUUYAKE_LABEL_MODEL": "claude-sonnet-5-5"})
         self.assertEqual(cfg.model, "claude-sonnet-5-5")
+
+
+
+PROFILE = {"sky_pct": 45, "horizon_visible": True, "view": "normal", "image_quality": "good", "confidence": "high", "notes": "Summit with sky above."}
+
+
+class ProfileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data = Path(self.tmp.name)
+        self.settings = make_settings(self.data)
+        self.store = FrameStore(self.data)
+        self.cam = make_camera()
+        self.cfg = vlm.LabelConfig()
+        fill = 0x10
+        # 12/12–12/15 的日落：每个事件 3 帧，太阳高度 +3、+1、-1°
+        for d in range(12, 16):
+            win = windows_for(self.cam, date(2026, 12, d), self.settings)[1]
+            self.store.record_window(win, win.expected_frames(2))
+            for minute, elev in zip(win.frame_minutes(2)[:3], (3.0, 1.0, -1.0), strict=True):
+                stamp = minute + "01"
+                fill += 1
+                self.store.save_frame(
+                    source="jma_volcam", code=self.cam.code, camera_id=self.cam.id, stamp=stamp, ts_utc=parse_jst_stamp(stamp),
+                    window=win, sun_elev_deg=elev, sun_az_deg=240.0, data=make_jpeg(fill=fill), width=640, height=360,
+                    url="u", via="live",
+                )  # fmt: skip
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_frames_prefer_clear_labels_newest_and_sunlit(self):
+        from yuuyake.labeling import profile
+
+        labels = vlm.LabelStore(self.data)
+        for d, lab in (("2026-12-12", {"usable": True, "issues": []}), ("2026-12-15", {"usable": False, "issues": ["fog_or_cloud_at_camera"]})):
+            labels.add({"camera_id": self.cam.id, "event_date": d, "event": "sunset", "model": "m", "label": lab})
+        frames = profile.profile_frames(self.store, labels, self.cam)
+        # 能看清的 12/12 优先，其次没有标签的 12/14、12/13（新的在前），雾里的 12/15 落选
+        self.assertEqual([f["event_date"] for f in frames], ["2026-12-12", "2026-12-13", "2026-12-14"])
+        self.assertTrue(all(f["sun_elev_deg"] == 3.0 for f in frames))
+
+    def test_run_profiles_and_eligibility(self):
+        from yuuyake.labeling import profile
+
+        fake = FakeRun(stream(PROFILE))
+        runner = profile.profile_runner(self.cfg, self.data / "state" / "label-cwd", run=fake)
+        store = profile.ProfileStore(self.data)
+        labels = vlm.LabelStore(self.data)
+        other = make_camera(code="50302", lat=32.88, lon=131.06)
+        out = profile.run_profiles(runner, self.store, labels, store, [self.cam, other], self.cfg)
+        self.assertEqual((out["profiled"], out["no_frames"]), (1, [other.id]))
+        argv, kw = fake.calls[0]
+        self.assertEqual(json.loads(argv[argv.index("--json-schema") + 1]), profile.PROFILE_SCHEMA)
+        self.assertEqual(argv[argv.index("--system-prompt") + 1], profile.PROFILE_PROMPT)
+        content = json.loads(kw["input"])["message"]["content"]
+        self.assertEqual(sum(b["type"] == "image" for b in content), 3)
+        rec = store.latest()[self.cam.id]
+        self.assertEqual((rec["profile"]["sky_pct"], rec["resolution"], rec["prompt_version"]), (45, [640, 360], profile.PROFILE_VERSION))
+        self.assertEqual(profile.eligibility(rec), {"eligible": True, "reasons": []})
+        # 已有档案不重做；--redo 时重做
+        self.assertEqual(profile.run_profiles(runner, self.store, labels, store, [self.cam], self.cfg)["todo"], 0)
+        self.assertEqual(profile.run_profiles(runner, self.store, labels, store, [self.cam], self.cfg, redo=True, dry_run=True)["todo"], 1)
+
+        bad = {"profile": {**PROFILE, "sky_pct": 10, "view": "telephoto"}}
+        self.assertEqual(profile.eligibility(bad), {"eligible": False, "reasons": ["little_sky", "telephoto"]})
+        self.assertEqual(profile.eligibility(None)["eligible"], None)
+        profiles = {"a": bad, "b": rec}
+        self.assertFalse(profile.included("a", profiles, {}))
+        self.assertTrue(profile.included("a", profiles, {"a": {"include": True}}))  # 手动开关优先
+        self.assertFalse(profile.included("b", profiles, {"b": {"include": False}}))
+        self.assertTrue(profile.included("c", profiles, {}))  # 没有档案时参与
 
 
 if __name__ == "__main__":

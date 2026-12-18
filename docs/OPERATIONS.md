@@ -110,7 +110,12 @@ cd ~/apps/yuuyake/app
 export YUUYAKE_DATA_DIR=~/.local/share/yuuyake PYTHONPATH=src PATH=~/.local/bin:$PATH
 python3 -m yuuyake label run --dry-run                       # 最近 3 天待标的事件数（不调用 Claude）
 python3 -m yuuyake label run --date 2026-12-12 --limit 5     # 手动试跑几个
-python3 -m yuuyake label show --date 2026-12-12              # 某天的等级分布和最亮的事件
+python3 -m yuuyake label show --date 2026-12-12              # 某天的等级分布、手册版本和最亮的事件
+python3 -m yuuyake label profile --dry-run                   # 还没有相机档案的相机（不调用 Claude）
+python3 -m yuuyake label profile                             # 建相机档案：每台一次调用、3 帧，约 91 次
+python3 -m yuuyake label profile --camera jma_volcam:31602 --redo   # 相机转动或变焦后重做
+python3 -m yuuyake label profiles                            # 档案一览、哪些相机不参与准确度统计
+python3 -m yuuyake label run --date 2026-12-17 --relabel     # 用当前手册重标某天（旧标签保留；占订阅额度，先问项目负责人）
 ~/.local/bin/claude auth status                              # 登录状态和到期时间
 journalctl -u yuuyake-label -n 30 --no-pager
 ```

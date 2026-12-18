@@ -11,7 +11,16 @@
 ``max_utilization`` 就停下，剩下的留给下一轮。原图 30 天后删除，所以每轮回看最近几天，补上漏标的。
 
 标签逐行追加到 ``labels/vlm/<YYYYMMDD>.jsonl``（永久保留），记录模型、提示词版本、所用帧和用量，
-换模型或改提示词后新旧标签可以并存比较。
+换模型或改提示词后新旧标签可以并存比较。已经有标签（任何提示词版本）的事件默认不重标，
+要用新手册重标旧事件时显式加 ``relabel``。
+
+手册 v2（glow-rubric-v2，2026-12-18）：
+- 「能不能用」只问这次的画面能不能看出霞（雾里、镜头有水滴、夜间、几乎没有天空都不能），
+  天空占比、视野宽窄这类每台相机固定的性质改由相机档案（``labeling.profile``）给出；
+- 去掉 ``other``，问题只能从列表里选；
+- 加上染色云占比、颜色强度、云量三个数值，等级以外还能做细的比较、核对气象模型的云量；
+- 写入前用 ``normalize_label`` 做一致性校验：挡住画面的问题一律不可用，等级等于逐帧最大值，
+  改动记在 ``fixes``，解决不了的矛盾记在 ``warnings``。
 """
 
 from __future__ import annotations
@@ -34,18 +43,21 @@ from yuuyake.timeutil import JST, iso_utc, parse_iso_utc, utcnow
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "glow-rubric-v1"
+PROMPT_VERSION = "glow-rubric-v2"
 
 ISSUES = [
     "night_or_infrared",
     "fog_or_cloud_at_camera",
     "drops_or_snow_on_lens",
-    "overexposed_or_sun_glare",
-    "too_dark",
     "little_or_no_sky",
+    "too_dark",
+    "overexposed_or_sun_glare",
+    "haze_or_poor_visibility",
+    "blurry_or_low_quality",
     "camera_moved_or_zoomed",
-    "other",
 ]
+# 有这些问题时看不出霞：一律不可用（不是 0 级）
+BLOCKING_ISSUES = frozenset({"night_or_infrared", "fog_or_cloud_at_camera", "drops_or_snow_on_lens", "little_or_no_sky"})
 CLOUD_TYPES = [
     "none",
     "high_cirrus",
@@ -61,12 +73,12 @@ LABEL_SCHEMA = {
     "properties": {
         "usable": {"type": "boolean"},
         "issues": {"type": "array", "items": {"type": "string", "enum": ISSUES}},
-        "sky_visible": {"type": "string", "enum": ["none", "small", "half", "most"]},
-        "sun_side_visible": {"type": "boolean"},
         "grade": {"type": "integer", "enum": [0, 1, 2, 3, 4]},
         "per_frame_grade": {"type": "array", "items": {"type": "integer", "enum": [0, 1, 2, 3, 4]}},
         "peak_frame": {"type": "integer"},
-        "colored_cloud_share": {"type": "string", "enum": ["0", "<10%", "10-30%", "30-60%", ">60%"]},
+        "colored_cloud_pct": {"type": "integer"},
+        "color_intensity": {"type": "integer", "enum": [0, 1, 2, 3]},
+        "cloud_cover_pct": {"type": "integer"},
         "cloud_types": {"type": "array", "items": {"type": "string", "enum": CLOUD_TYPES}},
         "terrain_alpenglow": {"type": "boolean"},
         "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
@@ -75,12 +87,12 @@ LABEL_SCHEMA = {
     "required": [
         "usable",
         "issues",
-        "sky_visible",
-        "sun_side_visible",
         "grade",
         "per_frame_grade",
         "peak_frame",
-        "colored_cloud_share",
+        "colored_cloud_pct",
+        "color_intensity",
+        "cloud_cover_pct",
         "cloud_types",
         "terrain_alpenglow",
         "confidence",
@@ -91,34 +103,95 @@ LABEL_SCHEMA = {
 
 SYSTEM_PROMPT = """You label webcam frames for a sunrise/sunset glow (Japanese: 朝焼け/夕焼け, "fire clouds") forecasting project.
 
-Each request shows a few frames, in time order, from one fixed Japan Meteorological Agency volcano-monitoring camera during one sunrise or sunset. The images are 640x360 with an on-screen caption (station name and time) that you should ignore. Your labels are used as ground truth to calibrate a forecast model, so be consistent and literal.
+Each request shows a few frames, in time order, from one fixed Japan Meteorological Agency volcano-monitoring camera during one sunrise or sunset. The images have an on-screen caption (station name and time) that you should ignore. Your labels are used as ground truth to calibrate a forecast model, so be consistent, literal and conservative: when unsure between two grades, choose the lower one.
 
-What counts as glow: clouds lit from below by the low sun, turning yellow-orange, orange, red, pink or magenta. Judge the clouds themselves, across all frames, and grade the best moment (the peak).
+What counts as glow: clouds lit from below by the low sun, turning orange, red, pink or magenta. Judge the clouds themselves, across all frames, and grade the best moment (the peak).
 
 Not glow:
 - a smooth orange or yellow band along the horizon with no clouds (that is clear-sky twilight);
-- the sun disk itself, lens flare, or glare;
-- warm color added uniformly by the camera's white balance (look at whether the clouds contrast with the surrounding sky);
-- red light on snow or on the mountain (alpenglow on terrain): set terrain_alpenglow, but do not count it in the grade.
+- the sun disk itself, lens flare, glare, or sunlit haze around the sun;
+- golden, yellow or white bright edges on clouds near the sun while the clouds themselves stay gray or white (that is at most grade 1);
+- pale warm daylight on everything, or warm color added uniformly by the camera's white balance (check whether the clouds contrast with the surrounding sky);
+- pink or orange light on snow, the mountain, mist or steam (alpenglow on terrain): set terrain_alpenglow, but do not count it in the grade.
 
 Grade (peak over the frames, judged over the part of the sky the camera shows):
 0 - none: no colored clouds. Clear sky, gray overcast, or clouds that stay gray or white.
-1 - weak: faint tint on a few clouds or a small patch; easy to miss.
-2 - moderate: clearly colored clouds over a modest part of the visible sky (roughly 10-30%), or larger areas with only pale color.
+1 - weak: faint tint on a few clouds, golden cloud edges, or a small patch; easy to miss.
+2 - moderate: clouds clearly orange, red or pink (not just golden) over a modest part of the visible sky (roughly 10-30%), or larger areas with pale color.
 3 - strong: vivid orange, red or pink over a large part of the clouds (roughly 30-60% of the visible sky).
 4 - spectacular: intense red, magenta or deep orange over most of the visible cloudy sky (over 60%).
 
+usable: could glow be seen in these frames if it happened? Set usable false when any of these hides the sky for the whole event: night_or_infrared (monochrome or night image), fog_or_cloud_at_camera (the camera itself is inside fog or cloud, the view is white or gray up close), drops_or_snow_on_lens (drops, snow or frost blur most of the view), little_or_no_sky (the image shows almost no sky, e.g. a crater close-up). If at least one frame shows enough sky clearly, the event is usable; list the problems of the other frames as issues anyway. When usable is false, set grade 0, all per_frame_grade 0, peak_frame -1, colored_cloud_pct 0 and color_intensity 0.
+
+issues: every problem you see, even when the event is still usable. Use only these values:
+- night_or_infrared, fog_or_cloud_at_camera, drops_or_snow_on_lens, little_or_no_sky: as above; list them only when they hide the sky for the whole event, otherwise describe the partial problem with the values below;
+- too_dark: some frames too dark to judge colors;
+- overexposed_or_sun_glare: washed-out sky or strong glare;
+- haze_or_poor_visibility: haze, mist or fog patches below or in the distance, low contrast, but the camera is not inside the fog;
+- blurry_or_low_quality: out of focus, heavy compression, smears or low resolution;
+- camera_moved_or_zoomed: the view changes between frames.
+Plain overcast or clear sky is not an issue: leave issues empty.
+
 Other fields:
-- usable: false if the frames cannot support a judgment at all (night or infrared monochrome image, camera inside fog or cloud, lens covered by drops or snow, almost no sky in view). When usable is false, grade 0 and list the issues.
-- issues: everything that degrades the frames, even when still usable.
-- sky_visible: how much of the image is sky.
-- sun_side_visible: whether the view includes the part of the sky toward the sun's azimuth (the request gives the camera bearing and the sun azimuth).
-- per_frame_grade: one grade per frame in the order shown, using the same scale.
+- per_frame_grade: one grade per frame in the order shown, using the same scale; grade must equal the highest of them.
 - peak_frame: index (0-based) of the frame with the strongest glow; -1 if grade is 0.
-- colored_cloud_share: share of the visible sky covered by colored clouds at the peak.
+- colored_cloud_pct: at the peak frame, percent (0-100) of the visible sky covered by glowing clouds; 0 when grade is 0.
+- color_intensity: at the peak frame, the strongest cloud color: 0 none, 1 pale or golden tint, 2 clear orange, red or pink, 3 vivid or deep red, magenta or orange.
+- cloud_cover_pct: percent (0-100) of the visible sky covered by any cloud, in the middle frame (fog at the camera does not count; if the event is not usable, give your best guess or 0).
 - cloud_types: cloud types you can see in any frame.
 - confidence: how sure you are of the grade.
 - notes: one short sentence, in English, on what decided the grade."""
+
+
+def normalize_label(label: dict, n_frames: int) -> tuple[dict, list[str], list[str]]:
+    """一致性校验。返回（改好的标签, 改了什么, 解决不了的矛盾）。
+
+    只按确定的规则改：挡住画面的问题 → 不可用；不可用 → 等级等清零；等级 = 逐帧最大值；
+    峰值帧跟着等级走；百分比夹到 0–100。等级和染色云占比对不上这类只记下来，不替模型改判断。
+    """
+    lab = dict(label)
+    fixes: list[str] = []
+    warnings: list[str] = []
+    for k in ("colored_cloud_pct", "cloud_cover_pct"):
+        v = lab.get(k)
+        if isinstance(v, int) and not isinstance(v, bool) and not 0 <= v <= 100:
+            lab[k] = min(100, max(0, v))
+            fixes.append(f"{k} {v} clamped")
+    blocking = sorted(set(lab.get("issues") or []) & BLOCKING_ISSUES)
+    if blocking and lab.get("usable"):
+        lab["usable"] = False
+        fixes.append("usable -> false (" + ", ".join(blocking) + ")")
+    if not lab.get("usable"):
+        cleared = {"grade": 0, "peak_frame": -1, "colored_cloud_pct": 0, "color_intensity": 0}
+        changed = [k for k, v in cleared.items() if lab.get(k) != v]
+        if any(lab.get("per_frame_grade") or []):
+            changed.append("per_frame_grade")
+        lab.update(cleared)
+        lab["per_frame_grade"] = [0] * len(lab.get("per_frame_grade") or [])
+        if changed:
+            fixes.append("unusable: cleared " + ", ".join(changed))
+        return lab, fixes, warnings
+    per = lab.get("per_frame_grade") or []
+    if len(per) == n_frames and per:
+        top = max(per)
+        if lab.get("grade") != top:
+            fixes.append(f"grade {lab.get('grade')} -> {top} (max of per_frame_grade)")
+            lab["grade"] = top
+        peak = lab.get("peak_frame")
+        if top == 0 and peak != -1:
+            lab["peak_frame"] = -1
+            fixes.append(f"peak_frame {peak} -> -1")
+        elif top > 0 and not (isinstance(peak, int) and 0 <= peak < len(per) and per[peak] == top):
+            lab["peak_frame"] = per.index(top)
+            fixes.append(f"peak_frame {peak} -> {lab['peak_frame']}")
+    else:
+        warnings.append(f"per_frame_grade has {len(per)} items for {n_frames} frames")
+    grade, pct, inten = lab.get("grade"), lab.get("colored_cloud_pct"), lab.get("color_intensity")
+    if grade == 0 and (pct or inten):
+        warnings.append(f"grade 0 with colored_cloud_pct {pct}, color_intensity {inten}")
+    if isinstance(grade, int) and grade >= 1 and (not pct or not inten):
+        warnings.append(f"grade {grade} with colored_cloud_pct {pct}, color_intensity {inten}")
+    return lab, fixes, warnings
 
 
 @dataclass(frozen=True)
@@ -326,10 +399,14 @@ def parse_stream(stdout: str, returncode: int = 0, stderr: str = "") -> Reply:
 class ClaudeCode:
     """一次调用标一个事件。``run`` 可替换，测试里不真正启动进程。"""
 
-    def __init__(self, cfg: LabelConfig, cwd: Path, run=subprocess.run):
+    def __init__(
+        self, cfg: LabelConfig, cwd: Path, run=subprocess.run, *, system_prompt: str = SYSTEM_PROMPT, schema: dict = LABEL_SCHEMA
+    ):
         self.cfg = cfg
         self.cwd = Path(cwd)
         self._run = run
+        self.system_prompt = system_prompt
+        self.schema = schema
 
     def argv(self) -> list[str]:
         return [
@@ -340,9 +417,9 @@ class ClaudeCode:
             "--effort",
             self.cfg.effort,
             "--system-prompt",
-            SYSTEM_PROMPT,
+            self.system_prompt,
             "--json-schema",
-            json.dumps(LABEL_SCHEMA, separators=(",", ":")),
+            json.dumps(self.schema, separators=(",", ":")),
             "--tools",
             "",
             "--strict-mcp-config",
@@ -396,11 +473,14 @@ class LabelStore:
             return []
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def labeled_keys(self, day: str, model: str) -> set[tuple[str, str, str]]:
+    def labeled_keys(self, day: str, model: str, *, current_prompt_only: bool = False) -> set[tuple[str, str, str]]:
+        """这个模型已经标过的事件。默认任何提示词版本都算；``current_prompt_only`` 时只算当前版本（重标用）。"""
         return {
             (r["camera_id"], r["event_date"], r["event"])
             for r in self.records(day)
-            if r.get("model") == model and r.get("prompt_version") == PROMPT_VERSION and r.get("label")
+            if r.get("model") == model
+            and r.get("label")
+            and (not current_prompt_only or r.get("prompt_version") == PROMPT_VERSION)
         }
 
     def add(self, rec: dict) -> None:
@@ -429,6 +509,7 @@ def recent_days(now: datetime, n: int) -> list[str]:
 
 
 def _record(ev: EventFrames, cfg: LabelConfig, reply: Reply) -> dict:
+    label, fixes, warnings = normalize_label(reply.label, len(ev.frames))
     rec = {
         "camera_id": ev.camera.id,
         "event_date": ev.event_date,
@@ -441,13 +522,14 @@ def _record(ev: EventFrames, cfg: LabelConfig, reply: Reply) -> dict:
         "prompt_version": PROMPT_VERSION,
         "frames": ev.frames,
         "created_utc": iso_utc(utcnow()),
-        "label": reply.label,
+        "label": label,
         "usage": reply.usage,
         "cost_usd_equiv": reply.cost_usd,
     }
-    n = len(reply.label.get("per_frame_grade") or [])
-    if n != len(ev.frames):
-        rec["warning"] = f"per_frame_grade has {n} items for {len(ev.frames)} frames"
+    if fixes:
+        rec["fixes"] = fixes
+    if warnings:
+        rec["warnings"] = warnings
     return rec
 
 
@@ -462,8 +544,12 @@ def run_labels(
     now: datetime | None = None,
     limit: int | None = None,
     dry_run: bool = False,
+    relabel: bool = False,
 ) -> dict:
-    """给这些日期上还没有标签的事件逐个打分。返回统计；``stopped`` 说明为什么提前停下。"""
+    """给这些日期上还没有标签的事件逐个打分。返回统计；``stopped`` 说明为什么提前停下。
+
+    ``relabel``：只有旧版手册标签的事件也重标（新标签追加在后面，旧的保留）。
+    """
     now = now or utcnow()
     todo: list[EventFrames] = []
     skipped: dict[str, int] = {}
@@ -471,7 +557,7 @@ def run_labels(
         cands, sk = candidate_events(store, cameras, day, cfg, now)
         for k, v in sk.items():
             skipped[k] = skipped.get(k, 0) + v
-        done = labels.labeled_keys(day, cfg.model)
+        done = labels.labeled_keys(day, cfg.model, current_prompt_only=relabel)
         todo += [e for e in cands if e.key not in done]
     cap = cfg.max_events if limit is None else min(limit, cfg.max_events)
     out = {

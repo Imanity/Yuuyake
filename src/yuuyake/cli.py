@@ -352,7 +352,7 @@ def cmd_forecast_show(args, settings: Settings) -> int:
 def cmd_forecast_evaluate(args, settings: Settings) -> int:
     from yuuyake.forecast.evaluate import evaluate
 
-    print(json.dumps(evaluate(settings.data_dir, args.lead, args.label_model), ensure_ascii=False, indent=2))
+    print(json.dumps(evaluate(settings.data_dir, args.lead, args.label_model, args.all_cameras), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -375,11 +375,59 @@ def cmd_label_run(args, settings: Settings) -> int:
             cfg,
             limit=args.limit,
             dry_run=args.dry_run,
+            relabel=args.relabel,
         )
     finally:
         store.close()
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 1 if out["stopped"] and "consecutive failures" in out["stopped"] else 0
+
+
+def cmd_label_profile(args, settings: Settings) -> int:
+    from yuuyake.collector.store import FrameStore
+    from yuuyake.labeling import profile, vlm
+
+    cfg = vlm.load_label_config(args.label_config)
+    runner = profile.profile_runner(cfg, settings.data_dir / "state" / "label-cwd")
+    store = FrameStore(settings.data_dir)
+    try:
+        out = profile.run_profiles(
+            runner,
+            store,
+            vlm.LabelStore(settings.data_dir),
+            profile.ProfileStore(settings.data_dir),
+            _cameras(settings, args.camera),
+            cfg,
+            limit=args.limit,
+            dry_run=args.dry_run,
+            redo=args.redo,
+        )
+    finally:
+        store.close()
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 1 if out["stopped"] and "consecutive failures" in out["stopped"] else 0
+
+
+def cmd_label_profiles(args, settings: Settings) -> int:
+    from yuuyake.labeling import profile
+
+    profiles = profile.ProfileStore(settings.data_dir).latest()
+    flags = profile.load_human_flags(settings.data_dir)
+    cams = _cameras(settings)
+    done = [c for c in cams if c.id in profiles]
+    n_in = sum(profile.included(c.id, profiles, flags) for c in done)
+    print(f"{len(done)}/{len(cams)} 台有档案，其中参与准确度统计 {n_in} 台（手动开关优先）")
+    for c in sorted(done, key=lambda c: profiles[c.id]["profile"].get("sky_pct", 0)):
+        p = profiles[c.id]["profile"]
+        elig = profile.eligibility(profiles[c.id])
+        flag = flags.get(c.id)
+        mark = "参与" if profile.included(c.id, profiles, flags) else "不计"
+        print(
+            f"  {c.code:>6} {mark} 天空{p.get('sky_pct', '?'):>3}% {p.get('view', '?'):9s} {p.get('image_quality', '?'):4s} "
+            f"地平线{'有' if p.get('horizon_visible') else '无'} {','.join(elig['reasons']) or '-':24s}"
+            f"{' 手动' if flag else ''} {c.name}  {p.get('notes', '')}"
+        )
+    return 0
 
 
 def cmd_label_show(args, settings: Settings) -> int:
@@ -395,15 +443,19 @@ def cmd_label_show(args, settings: Settings) -> int:
     names = {c.id: c for c in _cameras(settings)}
     usable = [r for r in recs if r["label"].get("usable")]
     grades = Counter(r["label"]["grade"] for r in usable)
+    versions = Counter(r.get("prompt_version") for r in recs)
     print(
         f"{day}：{len(recs)} 个事件有标签，可用 {len(usable)} 个；等级分布 "
         + " ".join(f"{g}级={grades.get(g, 0)}" for g in range(5))
+        + "；手册 "
+        + " ".join(f"{v}={n}" for v, n in sorted(versions.items(), key=lambda x: str(x[0])))
     )
     for r in sorted(usable, key=lambda r: -r["label"]["grade"])[: args.top]:
         cam = names.get(r["camera_id"])
         lab = r["label"]
+        share = f"{lab['colored_cloud_pct']}%" if "colored_cloud_pct" in lab else lab.get("colored_cloud_share", "")
         print(
-            f"  {r['camera_id'].split(':')[-1]} {r['event']:7s} 等级 {lab['grade']}  {lab['colored_cloud_share']:>7}  "
+            f"  {r['camera_id'].split(':')[-1]} {r['event']:7s} 等级 {lab['grade']}  {share:>7}  "
             f"{lab['confidence']:6s} {cam.name if cam else ''}  {lab['notes']}"
         )
     return 0
@@ -520,6 +572,7 @@ def build_parser() -> argparse.ArgumentParser:
     fe = fc.add_parser("evaluate", help="与标签对齐，比较各方法")
     fe.add_argument("--lead", choices=["same-day", "day-ahead"], default="day-ahead")
     fe.add_argument("--label-model", help="只用这个模型打的标签")
+    fe.add_argument("--all-cameras", action="store_true", help="不按相机档案和手动开关排除相机")
     fe.set_defaults(func=cmd_forecast_evaluate)
 
     lb = sub.add_parser("label", help="视觉大模型弱标签").add_subparsers(dest="sub", required=True)
@@ -528,8 +581,17 @@ def build_parser() -> argparse.ArgumentParser:
     lr.add_argument("--camera", action="append")
     lr.add_argument("--limit", type=int, help="最多标几个事件（试跑用）")
     lr.add_argument("--dry-run", action="store_true", help="只统计待标事件，不调用 Claude")
+    lr.add_argument("--relabel", action="store_true", help="只有旧版手册标签的事件也用当前手册重标（旧标签保留）")
     lr.add_argument("--label-config", help="默认 config/labeling.toml")
     lr.set_defaults(func=cmd_label_run)
+    lp = lb.add_parser("profile", help="给相机建档案：天空占比、视野、画质（Claude Code，订阅额度，每台一次）")
+    lp.add_argument("--camera", action="append")
+    lp.add_argument("--limit", type=int, help="最多建几台（试跑用）")
+    lp.add_argument("--dry-run", action="store_true", help="只统计待建的相机，不调用 Claude")
+    lp.add_argument("--redo", action="store_true", help="已有档案的也重做（相机转动或变焦后）")
+    lp.add_argument("--label-config", help="默认 config/labeling.toml")
+    lp.set_defaults(func=cmd_label_profile)
+    lb.add_parser("profiles", help="查看相机档案和是否参与准确度统计").set_defaults(func=cmd_label_profiles)
     ls = lb.add_parser("show", help="查看某天的标签")
     ls.add_argument("--date", help="事件日期 YYYY-MM-DD（JST），默认今天")
     ls.add_argument("--model", help="只看这个模型的标签")

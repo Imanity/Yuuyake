@@ -479,7 +479,26 @@ class EvaluateTest(unittest.TestCase):
             self.assertIn("yuuyake.avg", same_day["methods"])
             self.assertIn("sunsetglow.jma_msm", same_day["methods"])
             self.assertIn("mae_grade", same_day["methods"]["skyglow.avg"])
+            self.assertEqual(same_day["methods"]["skyglow.avg"]["mae_always_0"], 2.0)
+            self.assertIn("auc_grade_ge1", same_day["methods"]["yuuyake.avg"])
             self.assertEqual(evaluate(data, "day-ahead")["events_matched"], 0)
+            # 相机档案判为长焦的相机不参与（--all-cameras 时参与）；手动开关优先
+            with (data / "labels" / "vlm" / "profiles.jsonl").open("w", encoding="utf-8") as f:
+                f.write(_json.dumps({"camera_id": cams[1].id, "profile": {"sky_pct": 5, "view": "telephoto", "image_quality": "good"}}) + "\n")
+            out = evaluate(data, "same-day")
+            self.assertEqual((out["events_matched"], out["events_excluded_camera"], out["cameras_excluded"]), (1, 1, [cams[1].id]))
+            self.assertEqual(evaluate(data, "same-day", all_cameras=True)["events_matched"], 2)
+            (data / "labels" / "human").mkdir(parents=True)
+            (data / "labels" / "human" / "cameras.jsonl").write_text(_json.dumps({"camera_id": cams[1].id, "include": True}) + "\n", encoding="utf-8")
+            self.assertEqual(evaluate(data, "same-day")["events_matched"], 2)
+            # 同一事件后写的标签为准：重标成不可用后不再参与
+            sunset0 = next(e for e in doc["events"] if e["event"] == "sunset")
+            with (data / "labels" / "vlm" / "20261212.jsonl").open("a", encoding="utf-8") as f:
+                rec = {"camera_id": sunset0["camera_id"], "event_date": sunset0["event_date"], "event": "sunset", "model": "m",
+                       "label": {"usable": False, "grade": 0}}  # fmt: skip
+                f.write(_json.dumps(rec) + "\n")
+            out = evaluate(data, "same-day")
+            self.assertEqual((out["events_matched"], out["events_unusable"]), (1, 1))
 
 
 if __name__ == "__main__":

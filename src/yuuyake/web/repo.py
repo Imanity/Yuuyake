@@ -22,6 +22,7 @@ from yuuyake.forecast.evaluate import LEADS, auc, spearman
 from yuuyake.forecast.issue import archive_rank, issue_times, read_archive
 from yuuyake.forecast.methods import AVG, flat, versions
 from yuuyake.forecast.methods import METHODS as METHOD_REGISTRY
+from yuuyake.labeling import profile as camprofile
 from yuuyake.settings import Settings
 from yuuyake.timeutil import JST, iso_utc, parse_iso_utc, utcnow
 
@@ -69,6 +70,14 @@ def _key(rec: dict) -> tuple[str, str, str]:
 
 def _jst_day(ts: str) -> str:
     return parse_iso_utc(ts).astimezone(JST).date().isoformat()
+
+
+# 事件详情里给前端的 Claude 标签字段（v1、v2 手册的都列上，有哪个给哪个）
+LABEL_FIELDS = (
+    "usable", "grade", "per_frame_grade", "peak_frame", "confidence", "issues", "notes", "terrain_alpenglow",
+    "colored_cloud_share", "sun_side_visible",  # v1
+    "colored_cloud_pct", "color_intensity", "cloud_cover_pct",  # v2
+)
 
 
 class _FileCache:
@@ -196,7 +205,8 @@ class Repo:
         self._archives = _FileCache(_compact_archive)
         self._vlm = _FileCache(_read_jsonl)
         self._human = _FileCache(_read_jsonl)
-        self._built = (-1, -1, -1)
+        self._profiles = _FileCache(_read_jsonl)
+        self._built = (-1, -1, -1, -1)
         self._docs: list[dict] = []
         self._extras: tuple[Path | None, float, dict] = (None, 0.0, {})
         self._guesses: dict[tuple, list[dict]] = {}
@@ -204,6 +214,7 @@ class Repo:
         self._claude_all: list[dict] = []
         self._humans: dict[tuple, dict] = {}
         self._flags: dict[str, dict] = {}
+        self._profile: dict[str, dict] = {}
         self._board_cache: tuple[float, dict] | None = None
 
     # ---- 底层读取 -------------------------------------------------------------
@@ -234,7 +245,9 @@ class Repo:
             self._vlm.refresh(sorted(vlm.glob("[0-9]*.jsonl")) if vlm.exists() else [])
             human = self.data_dir / "labels" / "human"
             self._human.refresh(sorted(human.glob("*.jsonl")) if human.exists() else [])
-            built = (self._archives.version, self._vlm.version, self._human.version)
+            prof = vlm / "profiles.jsonl"
+            self._profiles.refresh([prof] if prof.exists() else [])
+            built = (self._archives.version, self._vlm.version, self._human.version, self._profiles.version)
             if built == self._built:
                 return
             self._built = built
@@ -270,6 +283,11 @@ class Repo:
                     elif "camera_id" in r and "include" in r:
                         flags[r["camera_id"]] = r
             self._humans, self._flags = humans, flags
+            self._profile = {r["camera_id"]: r for recs in self._profiles.values() for r in recs if r.get("profile")}
+
+    def include(self, camera_id: str) -> bool:
+        """是否参与准确度统计：网页上的手动开关优先，其次相机档案。"""
+        return camprofile.included(camera_id, self._profile, self._flags)
 
     # ---- 单个事件的「实况」与推测 --------------------------------------------
 
@@ -314,7 +332,19 @@ class Repo:
             "bearing_deg": round(cam.bearing_deg) if cam.bearing_deg is not None else None,
             "facing_confidence": cam.check_confidence,
             "page_url": cam.page_url,
-            "include": self._flags.get(cam.id, {}).get("include", True),
+            "include": self.include(cam.id),
+            "include_manual": cam.id in self._flags,
+            "profile": self._profile_brief(cam.id),
+        }
+
+    def _profile_brief(self, camera_id: str) -> dict | None:
+        rec = self._profile.get(camera_id)
+        if not rec:
+            return None
+        p = rec["profile"]
+        return {
+            **{k: p.get(k) for k in ("sky_pct", "view", "horizon_visible", "image_quality", "notes")},
+            **camprofile.eligibility(rec),
         }
 
     @staticmethod
@@ -544,8 +574,9 @@ class Repo:
                 "prompt_version": claude.get("prompt_version"),
                 "created_utc": claude.get("created_utc"),
                 "frames": [f["ts_utc"] for f in claude.get("frames", [])],
-                **{k: claude["label"].get(k) for k in ("usable", "grade", "per_frame_grade", "peak_frame", "colored_cloud_share",
-                                                       "confidence", "issues", "notes", "terrain_alpenglow", "sun_side_visible")},
+                **{k: claude["label"].get(k) for k in LABEL_FIELDS if k in claude["label"]},
+                "fixes": claude.get("fixes") or [],
+                "warnings": claude.get("warnings") or [],
             }
         human = self._humans.get(key)
         guesses = [
@@ -591,7 +622,7 @@ class Repo:
     def _accuracy(self, lead: str) -> dict:
         rows: dict[str, list[tuple]] = defaultdict(list)  # method -> [(grade, glow, truth)]
         for key in self._guesses:
-            if not self._flags.get(key[0], {}).get("include", True):
+            if not self.include(key[0]):
                 continue
             truth = self.truth(key)["grade"]
             if truth is None:

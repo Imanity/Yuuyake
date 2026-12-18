@@ -9,8 +9,10 @@ import {
   FACING,
   GRADE_HINTS,
   GRADE_NAMES,
+  INTENSITY_NAMES,
   ISSUE_NAMES,
   LEAD_NAMES,
+  VIEW_NAMES,
   api,
   clear,
   comboName,
@@ -23,6 +25,7 @@ import {
   errLegend,
   errorBox,
   eventLabel,
+  excludeReason,
   gradeBadge,
   gradeColor,
   gradeLegend,
@@ -301,7 +304,17 @@ export async function mount(root, params, nav) {
           el(
             "div",
             el("h2", cam.name),
-            el("p.small.muted", [cam.volcano, FACING[cam.facing] ? `相机${FACING[cam.facing]}${cam.facing_confidence === "confirmed" ? "" : "（推算）"}` : null].filter(Boolean).join(" · ")),
+            el(
+              "p.small.muted",
+              [
+                cam.volcano,
+                FACING[cam.facing] ? `相机${FACING[cam.facing]}${cam.facing_confidence === "confirmed" ? "" : "（推算）"}` : null,
+                cam.profile ? `天空约 ${cam.profile.sky_pct}% · ${VIEW_NAMES[cam.profile.view] || cam.profile.view}` : null,
+                excludeReason(cam) ? `不计入准确度（${excludeReason(cam)}）` : null,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            ),
           ),
           el("button.btn.ghost", { type: "button", "aria-label": "关闭", onclick: () => go({ camera: null }, true) }, "✕"),
         ),
@@ -425,9 +438,14 @@ export async function mount(root, params, nav) {
         ? el("div.row", gradeBadge(c.grade, { big: true }), el("span.small.muted", CONFIDENCE[c.confidence] || ""), c.terrain_alpenglow ? el("span.tag", "山体被染红（不计入）") : null)
         : el("p", el("b", "画面看不清，"), "这次不计入准确度。"),
       c.usable ? el("p.small.muted", GRADE_HINTS[c.grade]) : null,
+      c.usable && c.colored_cloud_pct != null
+        ? el("p.small", `染色的云约占天空 ${c.colored_cloud_pct}% · 颜色${INTENSITY_NAMES[c.color_intensity] ?? "—"} · 云量约 ${c.cloud_cover_pct}%`)
+        : null,
       strip.length ? el("div.row", { style: { gap: "4px" } }, el("span.small.muted", "逐帧："), strip) : null,
       (c.issues || []).length ? el("div", (c.issues || []).map((i) => el("span.tag", ISSUE_NAMES[i] || i))) : null,
       c.notes ? el("p.small", el("span.muted", "Claude 的说明（英文）："), c.notes) : null,
+      (c.fixes || []).length ? el("p.small.muted", `程序按规则改过（英文）：${c.fixes.join("；")}`) : null,
+      (c.warnings || []).length ? el("p.small.muted", `前后不一致（英文）：${c.warnings.join("；")}`) : null,
       el("p.small.muted", `${c.model} · ${c.prompt_version} · ${jstDayTime(c.created_utc)}`),
     );
   }
@@ -604,7 +622,7 @@ export async function mount(root, params, nav) {
         msg.textContent = err.message;
       }
     });
-    return el("label.row.small", { style: { marginTop: "8px" } }, box, "这台相机参与准确度统计（朝向不对、长期看不清时可以关掉）", msg);
+    return el("label.row.small", { style: { marginTop: "8px" } }, box, "这台相机参与准确度统计（手动设置优先于相机档案）", msg);
   }
 
   await apply(params);
