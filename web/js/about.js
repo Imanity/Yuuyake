@@ -34,8 +34,9 @@ export async function mount(root) {
       el(
         "ul",
         el("li", "每天 01:00 和 13:00（日本时间）更新，覆盖之后一天里的日出、日落。"),
-        el("li", "同一份数值模式数据，用三种方法各算一次；每种方法又分别用气象厅 MSM 和 ECMWF 两个气象模型算，再取两者平均。所以每个地方有六个推测加两个平均，页面上可以切换、并排比较。"),
+        el("li", "同一份数值模式数据（ECMWF），用三种方法各算一次，所以每个地方有三个推测，页面上可以切换、并排比较。"),
         el("li", "三种方法的原始指数刻度各不相同，页面上都换算成同一套 0–4 级；排行按所选方法自己的指数排。"),
+        el("li", "2026 年 12 月 22 日以前还同时用气象厅 MSM 算；用头十天的实况比较后，只保留更准的 ECMWF。回顾和看板里的旧事件也都按 ECMWF 的结果显示。"),
         el("li", "另有一个「只看云量」的对照组，用来检验这些方法是不是真的比瞎猜好。等实况攒够，会用它们校准出「标定模型」。"),
       ),
       el("h3", "本站基线"),
@@ -60,7 +61,7 @@ export async function mount(root) {
       ),
       el(
         "p.small.muted",
-        "两个对照组都是本站按公开说明独立重写的，没有拷贝原项目的代码；输入换成了本站同一次发布用的 MSM、ECMWF 数据，细节和原版有出入（例如不考虑地形），结果不代表原项目本身的水平。原项目的作者与本站无关。",
+        "两个对照组都是本站按公开说明独立重写的，没有拷贝原项目的代码；输入换成了本站同一次发布用的 ECMWF 数据，细节和原版有出入（例如不考虑地形），结果不代表原项目本身的水平。原项目的作者与本站无关。",
       ),
 
       el("h2", "实况是怎么来的"),
@@ -83,7 +84,7 @@ export async function mount(root) {
       el(
         "ul",
         el("li", a("https://www.data.jma.go.jp/vois/data/obs/volcam/volcam.php", "出典：気象庁ホームページ（監視カメラ画像）"), "，依", a("https://www.jma.go.jp/jma/kishou/info/coment.html", "公共データ利用規約（第1.0版）"), "使用。"),
-        el("li", a("https://open-meteo.com/", "Weather data by Open-Meteo.com"), "（CC BY 4.0），数值模式：JMA MSM、ECMWF IFS（含 0.25° 开放数据），气溶胶：CAMS。本站只显示由它们算出的指数，不显示原始气象数值。"),
+        el("li", a("https://open-meteo.com/", "Weather data by Open-Meteo.com"), "（CC BY 4.0），数值模式：ECMWF IFS（含 0.25° 开放数据），气溶胶：CAMS。本站只显示由它们算出的指数，不显示原始气象数值。"),
         el("li", "对照组的方法来自 ", a("https://github.com/couletian/Skyglow", "couletian/Skyglow"), " 和 ", a("https://github.com/b-z/sunsetglow", "b-z/sunsetglow"), "（本站独立重写）。"),
         el("li", a("https://maps.gsi.go.jp/development/ichiran.html", "地図：国土地理院"), "（淡色地図）。"),
         el("li", "地图组件 ", a("https://leafletjs.com/", "Leaflet"), "（BSD-2-Clause）。"),

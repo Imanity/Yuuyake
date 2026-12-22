@@ -1,7 +1,7 @@
 """网页的数据层：只读地汇总索引、推测存档和标签，按事件 ``(camera_id, event_date, event)`` 对齐。
 
 - 索引用只读连接（``mode=ro``），不会和采集器的写入冲突；
-- 推测存档和标签按文件修改时间增量缓存：新文件才解析，解压过的存档只留每个「方法.模型」的指数和等级；
+- 推测存档和标签按文件修改时间增量缓存：新文件才解析，解压过的存档只留页面上要用的「方法.模型」的指数和等级；
   同一发布时刻有原始和重做两份存档时只用一份（与 forecast evaluate 同一口径）；
   推测页要的分项（画布、缝隙……）只从最新一次发布里现读；
 - 「实况」以人工打分优先，没有时用 Claude 打分；``usable`` 为假（看不清）时没有实况。
@@ -20,8 +20,8 @@ from pathlib import Path
 from yuuyake.catalog import Camera
 from yuuyake.forecast.evaluate import LEADS, auc, spearman
 from yuuyake.forecast.issue import archive_rank, issue_times, read_archive
-from yuuyake.forecast.methods import AVG, flat, versions
 from yuuyake.forecast.methods import METHODS as METHOD_REGISTRY
+from yuuyake.forecast.methods import flat, versions
 from yuuyake.labeling import profile as camprofile
 from yuuyake.settings import Settings
 from yuuyake.timeutil import JST, iso_utc, parse_iso_utc, utcnow
@@ -29,9 +29,10 @@ from yuuyake.timeutil import JST, iso_utc, parse_iso_utc, utcnow
 EVENTS = ("sunrise", "sunset")
 ISSUE_TIMES_JST = ["01:00", "13:00"]
 MIN_SAMPLES = 30  # 少于这么多个事件时，准确度只给「样本不足」提示
-MODEL_COLUMNS = (("jma_msm", "MSM"), ("ecmwf_ifs", "ECMWF"), (AVG, "两模式平均"))
-DEFAULT_COMBO = "yuuyake.avg"  # 页面默认显示的「方法.模型」
-NAIVE_COMBO = "naive.avg"
+# 页面上的气象模型。2026-12-22 起只有 ECMWF；更早的存档里还有 MSM，页面不显示（forecast evaluate 仍会列出）
+MODEL_COLUMNS = (("ecmwf_ifs", "ECMWF"),)
+DEFAULT_COMBO = "yuuyake.ecmwf_ifs"  # 页面默认显示的「方法.模型」
+NAIVE_COMBO = "naive.ecmwf_ifs"
 CALIBRATED = "calibrated"  # 以后的标定模型，目前是占位
 # 推测页每种方法显示的分项（指数之外）
 EXTRA_FIELDS = {
@@ -42,12 +43,12 @@ EXTRA_FIELDS = {
 
 
 def combos() -> list[dict]:
-    """准确度表的行：三种方法 × (MSM, ECMWF, 平均)，加只看云量的对照和标定模型占位。"""
+    """准确度表的行：三种方法 × 页面上的气象模型，加只看云量的对照和标定模型占位。只有一个模型时名字里不带模型名。"""
     out = []
     for m, (name, _, _) in METHOD_REGISTRY.items():
         for model, model_name in MODEL_COLUMNS:
-            out.append({"key": f"{m}.{model}", "method": m, "model": model, "name": f"{name} · {model_name}"})
-    out.append({"key": NAIVE_COMBO, "method": "naive", "model": AVG, "name": "只看云量（对照）"})
+            out.append({"key": f"{m}.{model}", "method": m, "model": model, "name": f"{name} · {model_name}" if len(MODEL_COLUMNS) > 1 else name})
+    out.append({"key": NAIVE_COMBO, "method": "naive", "model": NAIVE_COMBO.split(".")[1], "name": "只看云量（对照）"})
     out.append({"key": CALIBRATED, "method": "calibrated", "model": None, "name": "标定模型", "placeholder": True})
     return out
 
@@ -61,6 +62,9 @@ def methods_meta() -> dict:
         "calibrated": {"key": CALIBRATED, "name": "标定模型", "placeholder": True},
         "default": DEFAULT_COMBO,
     }
+
+
+SHOWN = frozenset(c["key"] for c in combos())  # 页面上用到的「方法.模型」
 RAW_PATH = re.compile(r"^raw/[a-z0-9_]+/\d{8}/[0-9A-Za-z_-]+/\d{14}\.jpg$")  # raw/<源>/<JST 日期>/<相机>/<时刻>.jpg
 
 
@@ -127,7 +131,7 @@ def _compact_archive(path: Path) -> dict:
                 "event": ev["event"],
                 "event_utc": ev["event_utc"],
                 "lead_h": ev["lead_h"],
-                "values": {k: (v.get("value"), v.get("grade")) for k, v in flat(ev).items()},
+                "values": {k: (v.get("value"), v.get("grade")) for k, v in flat(ev).items() if k in SHOWN},
             }
         )
     models = {}
@@ -157,8 +161,9 @@ def _extras(path: Path) -> dict[tuple, dict]:
     for ev in read_archive(path).get("events", []):
         extras = {}
         for k, v in flat(ev).items():
-            method, model = k.split(".")
-            fields = ("spread",) if model == AVG else EXTRA_FIELDS.get(method, ())
+            if k not in SHOWN:
+                continue
+            fields = EXTRA_FIELDS.get(k.split(".")[0], ())
             e = {x: v.get(x) for x in fields if v.get(x) is not None}
             if e:
                 extras[k] = e
@@ -782,7 +787,7 @@ class Repo:
         return out
 
     def _abs_errors_by_camera(self) -> dict[str, list[int]]:
-        """前一天推测（本站基线、两模式平均）与实况的绝对误差，按相机分组。只看有实况的事件。"""
+        """前一天推测（本站基线）与实况的绝对误差，按相机分组。只看有实况的事件。"""
         out: dict[str, list[int]] = defaultdict(list)
         for k in set(self._claude) | set(self._humans):
             g = self.guess_summary(k).get("day-ahead")

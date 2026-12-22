@@ -1,7 +1,9 @@
 # 推测发布配置（python -m yuuyake forecast ...）。说明见 docs/DESIGN.md「预报」。
 [forecast]
 # 气象模型；每个模型用到的 Open-Meteo 模式、起报周期和发布延迟在 src/yuuyake/forecast/models.py。
-models = ["jma_msm", "ecmwf_ifs"]
+# 2026-12-22 起只用 ECMWF（理由见 docs/research/analysis-2026-12-22.md）。要再比较 MSM 时，另写一份配置加上 "jma_msm"，
+# 用 --forecast-config 指定，在单独的数据目录里补算，不要改这里。
+models = ["ecmwf_ifs"]
 # 推测方法：本站基线、Skyglow 式、sunsetglow 式（见 src/yuuyake/forecast/methods.py）。
 methods = ["yuuyake", "skyglow", "sunsetglow"]
 # 本站基线：沿太阳方位角的采样距离（km），第一个必须是 0（观测点本身）。

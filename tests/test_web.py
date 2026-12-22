@@ -28,7 +28,7 @@ def scores(glow, grade, naive=0.5):
 
 
 def guesses_v2():
-    """schema 2：三种方法 × 两个气象模型。"""
+    """schema 2：三种方法 × 两个气象模型（2026-12-22 以前的存档；页面只读 ECMWF）。"""
     return {
         "yuuyake": {
             "jma_msm": {"value": 0.3, "grade": 2, "canvas": 0.5, "gaps": 1.0, "path_clear": 0.8, "view": 0.9, "naive": 0.5},
@@ -36,7 +36,7 @@ def guesses_v2():
         },
         "skyglow": {
             "jma_msm": {"value": 1.3, "grade": 2, "native_grade": 3, "prob": 0.4, "canvas": 0.7, "light": 0.2, "horizon": 0.9, "purity": 0.8},
-            "ecmwf_ifs": {"value": 0.5, "grade": 0, "native_grade": 0, "prob": 0.1, "canvas": 0.5, "light": 0.2, "horizon": 0.5, "purity": 0.6},
+            "ecmwf_ifs": {"value": 0.5, "grade": 0, "native_grade": 1, "prob": 0.1, "canvas": 0.5, "light": 0.2, "horizon": 0.5, "purity": 0.6},
         },
         "sunsetglow": {
             "jma_msm": {"value": 1.2, "grade": 2, "duration_min": 20, "peak_min": 6, "peak_coverage": 0.4, "hue": "橙红"},
@@ -82,7 +82,7 @@ class WebTest(unittest.TestCase):
                         "camera_id": cam.id, "code": cam.code, "event": "sunset", "event_date": "2026-12-12", "event_utc": ev_utc,
                         "sun_az_deg": 240.0, "lead_h": 27.0,
                         "inputs": {"jma_msm": {"low": [1]}},
-                        "scores": {"jma_msm": scores(0.5, 3), "ecmwf_ifs": scores(0.3, 2)},
+                        "scores": {"jma_msm": scores(0.5, 3), "ecmwf_ifs": scores(0.3, 2, naive=0.3)},
                         "ensemble": {"glow": 0.4, "grade": 2, "spread": 0.2, "p_grade_ge2": 1.0, "n_models": 2},
                     }
                     for cam in (self.fuji, self.aso)
@@ -163,18 +163,20 @@ class WebTest(unittest.TestCase):
         self.assertEqual(ev["claude"]["grade"], 1)
         self.assertEqual(ev["truth"], {"grade": 1, "source": "claude", "usable": True})
         da, sd = ev["guess"]["day-ahead"], ev["guess"]["same-day"]
-        # 旧格式：两模式指数 0.5、0.3 取平均 0.4 → 2 级；实况 1 级
-        self.assertEqual((da["methods"]["yuuyake.avg"]["grade"], da["methods"]["yuuyake.avg"]["error"]), (2, 1))
-        self.assertEqual(da["methods"]["yuuyake.jma_msm"]["error"], 2)
-        self.assertNotIn("skyglow.jma_msm", da["methods"])
-        self.assertEqual(da["methods"]["naive.avg"]["grade"], 3)  # 只看云量 0.5 → 3 级
-        # 新格式：六种加三个平均
-        self.assertEqual(sd["methods"]["yuuyake.avg"]["error"], 0)
-        self.assertEqual(sd["methods"]["skyglow.jma_msm"]["error"], 1)
-        self.assertEqual((sd["methods"]["sunsetglow.avg"]["value"], sd["methods"]["sunsetglow.avg"]["grade"]), (0.7, 1))
+        # 旧格式（只有本站基线）：ECMWF 2 级，实况 1 级
+        self.assertEqual((da["methods"]["yuuyake.ecmwf_ifs"]["grade"], da["methods"]["yuuyake.ecmwf_ifs"]["error"]), (2, 1))
+        self.assertNotIn("skyglow.ecmwf_ifs", da["methods"])
+        self.assertEqual(da["methods"]["naive.ecmwf_ifs"]["grade"], 2)  # 只看 ECMWF 的云量 0.3 → 2 级
+        # 新格式：三种方法
+        self.assertEqual(sd["methods"]["yuuyake.ecmwf_ifs"]["error"], 0)
+        self.assertEqual(sd["methods"]["skyglow.ecmwf_ifs"]["error"], -1)
+        self.assertEqual((sd["methods"]["sunsetglow.ecmwf_ifs"]["value"], sd["methods"]["sunsetglow.ecmwf_ifs"]["grade"]), (0.2, 0))
+        # 旧存档里的 MSM 和平均不发给前端
+        self.assertEqual({k.split(".")[-1] for k in sd["methods"]}, {"ecmwf_ifs", "calibrated"})
         self.assertTrue(da["methods"]["calibrated"]["placeholder"])
         self.assertEqual(len(ev["guesses"]), 2)
-        self.assertEqual(ev["methods"]["default"], "yuuyake.avg")
+        self.assertEqual(ev["methods"]["default"], "yuuyake.ecmwf_ifs")
+        self.assertEqual([m["key"] for m in ev["methods"]["models"]], ["ecmwf_ifs"])
         self.assertEqual([m["key"] for m in ev["methods"]["methods"]], ["yuuyake", "skyglow", "sunsetglow"])
         # 不把云量输入发给前端
         self.assertNotIn("inputs", json.dumps(ev))
@@ -197,12 +199,13 @@ class WebTest(unittest.TestCase):
         self.assertEqual(len(g["groups"]), 1)
         grp = g["groups"][0]
         self.assertEqual((grp["event_date"], grp["event"], grp["upcoming"]), ("2026-12-12", "sunset", False))
-        self.assertEqual({e["values"]["yuuyake.avg"][1] for e in grp["events"]}, {1})
+        self.assertEqual({e["values"]["yuuyake.ecmwf_ifs"][1] for e in grp["events"]}, {1})
         ev = grp["events"][0]
-        self.assertEqual(ev["values"]["skyglow.jma_msm"], [1.3, 2])
+        self.assertEqual(ev["values"]["skyglow.ecmwf_ifs"], [0.5, 0])
+        self.assertEqual(set(ev["values"]), {"yuuyake.ecmwf_ifs", "skyglow.ecmwf_ifs", "sunsetglow.ecmwf_ifs", "naive.ecmwf_ifs"})
         self.assertEqual(ev["extras"]["yuuyake.ecmwf_ifs"]["gaps"], 0.6)
-        self.assertEqual(ev["extras"]["sunsetglow.jma_msm"]["hue"], "橙红")
-        self.assertEqual(ev["extras"]["skyglow.avg"]["spread"], 2)
+        self.assertEqual(ev["extras"]["sunsetglow.ecmwf_ifs"]["hue"], "橙黄")
+        self.assertEqual(set(ev["extras"]), {"yuuyake.ecmwf_ifs", "skyglow.ecmwf_ifs", "sunsetglow.ecmwf_ifs"})
         self.assertNotIn("native_grade", json.dumps(g))
         self.assertEqual(g["models"]["ecmwf_ifs"]["fallback"], 1)
         self.assertEqual(g["versions"]["sunsetglow"], "sunsetglow-repro-1")
@@ -213,13 +216,13 @@ class WebTest(unittest.TestCase):
         _, b = self.get("/api/board")
         acc = b["accuracy"]["day-ahead"]
         by = {m["key"]: m for m in acc["methods"]}
-        self.assertEqual((acc["n"], acc["enough"], by["yuuyake.avg"]["n"], by["yuuyake.avg"]["mae"], by["yuuyake.avg"]["bias"]), (1, False, 1, 1.0, 1.0))
-        self.assertEqual((by["yuuyake.jma_msm"]["mae"], by["skyglow.avg"]["n"]), (2.0, 0))
-        self.assertEqual(len(acc["methods"]), 3 * 3 + 2)
+        self.assertEqual((acc["n"], acc["enough"], by["yuuyake.ecmwf_ifs"]["n"], by["yuuyake.ecmwf_ifs"]["mae"], by["yuuyake.ecmwf_ifs"]["bias"]), (1, False, 1, 1.0, 1.0))
+        self.assertEqual((by["yuuyake.ecmwf_ifs"]["name"], by["skyglow.ecmwf_ifs"]["n"]), ("本站基线", 0))
+        self.assertEqual(len(acc["methods"]), 3 + 2)
         self.assertTrue(by["calibrated"]["placeholder"])
         same = {m["key"]: m for m in b["accuracy"]["same-day"]["methods"]}
-        self.assertEqual((same["skyglow.jma_msm"]["n"], same["skyglow.jma_msm"]["mae"]), (1, 1.0))
-        self.assertEqual(b["method_meta"]["naive"]["key"], "naive.avg")
+        self.assertEqual((same["skyglow.ecmwf_ifs"]["n"], same["skyglow.ecmwf_ifs"]["mae"]), (1, 1.0))
+        self.assertEqual(b["method_meta"]["naive"]["key"], "naive.ecmwf_ifs")
         self.assertEqual(b["quota"]["days"][0]["events"], 2)
         self.assertEqual(b["quota"]["days"][0]["seven_day_delta"], 0.02)
         self.assertEqual(b["quota"]["latest_run"]["labeled"], 2)
@@ -243,13 +246,13 @@ class WebTest(unittest.TestCase):
             "attribution": "Weather data by Open-Meteo.com",
             "events": [
                 {"camera_id": self.fuji.id, "code": self.fuji.code, "event": "sunset", "event_date": "2026-12-12", "event_utc": self.ev_utc,
-                 "sun_az_deg": 240.0, "lead_h": 27.0, "guesses": {"yuuyake": {"jma_msm": {"value": 0.05, "grade": 0}}}}
+                 "sun_az_deg": 240.0, "lead_h": 27.0, "guesses": {"yuuyake": {"ecmwf_ifs": {"value": 0.05, "grade": 0}}}}
             ],
         }  # fmt: skip
         write_archive(self.data, redo, redo=True)
         _, ev = self.get(f"/api/event?camera={self.fuji.id}&date=2026-12-12&event=sunset")
         self.assertEqual(len(ev["guesses"]), 2)
-        self.assertEqual(ev["guess"]["day-ahead"]["methods"]["yuuyake.avg"]["grade"], 0)
+        self.assertEqual(ev["guess"]["day-ahead"]["methods"]["yuuyake.ecmwf_ifs"]["grade"], 0)
         _, b = self.get("/api/board")
         self.assertTrue(b["health"]["issues"][0]["redo"])
 
@@ -342,7 +345,7 @@ class WebTest(unittest.TestCase):
         self.assertEqual((rec["grade"], rec["labeler"], rec["notes"]), (3, "human", "粉色"))
         _, ev = self.get(f"/api/event?camera={self.fuji.id}&date=2026-12-12&event=sunset")
         self.assertEqual(ev["truth"], {"grade": 3, "source": "human", "usable": True})
-        self.assertEqual(ev["guess"]["day-ahead"]["methods"]["yuuyake.jma_msm"]["error"], 0)
+        self.assertEqual(ev["guess"]["day-ahead"]["methods"]["yuuyake.ecmwf_ifs"]["error"], -1)
         _, b = self.get("/api/board")
         self.assertEqual((b["agreement"]["pairs"], b["agreement"]["matrix"][3][1]), (1, 1))
         self.assertEqual(b["agreement"]["disagreements"][0]["human"], 3)

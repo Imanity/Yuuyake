@@ -261,7 +261,7 @@ export async function mount(root, params, nav) {
     );
   }
 
-  /** 六种推测这次各差多少：每格是各相机误差绝对值的平均，点格子切换地图和表格用的组合。 */
+  /** 三种推测这次各差多少：每格是各相机误差绝对值的平均，点格子切换地图和表格用的组合。 */
   function compareSection(rows) {
     const m = meta();
     const stats = (key) => {
@@ -280,8 +280,8 @@ export async function mount(root, params, nav) {
     };
     return el(
       "section",
-      el("h3", "六种推测，这次谁更准"),
-      comboTable(m, cell, { selected: state.mode === "truth" ? null : state.combo, onPick: (key) => go({ m: key, mode: state.mode === "truth" ? "error" : state.mode }), label: "各推测与实况的平均差" }),
+      el("h3", "三种推测，这次谁更准"),
+      comboTable(m, cell, { selected: state.mode === "truth" ? null : state.combo, onPick: (key) => go({ m: key, mode: state.mode === "truth" ? "error" : state.mode }), label: "各推测与实况的平均差", column: "平均差（级）" }),
       el("p.small.muted", `每格是推测和实况平均差几级，越小越好；粗体最好。只看云量的对照组：${all[m.naive.key] ? all[m.naive.key].mae.toFixed(1) + " 级" : "—"}。点格子在地图上看它的误差。单次事件样本很少，长期比较看`, el("a", { href: "#/board" }, "看板"), "。"),
     );
   }

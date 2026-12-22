@@ -1,5 +1,5 @@
 // 推测页：地图上是最新一次推测里某个日出 / 日落的火烧云指数，右侧（窄屏在下方）是排行和单个地点的说明。
-// 三种方法（本站基线、Skyglow 式、sunsetglow 式）× 两个气象模型（MSM、ECMWF）和两模型平均，可以切换；
+// 三种方法（本站基线、Skyglow 式、sunsetglow 式）可以切换，都用 ECMWF 的数据算；
 // 等级都换算成同一套 0–4 级，排行按所选组合自己的指数排。
 import { cameraLayer, createMap, gradeLine, mapTooltip } from "./map.js";
 import {
@@ -182,10 +182,6 @@ export async function mount(root, params, nav) {
 
   function detail(grp, cam) {
     const ev = grp?.byCam.get(cam.id);
-    const [method, model] = state.combo.split(".");
-    const grades = ["jma_msm", "ecmwf_ifs"].map((x) => gradeOf(ev, `${method}.${x}`)).filter((g) => g !== null && g !== undefined);
-    const spread = grades.length === 2 ? Math.abs(grades[0] - grades[1]) : null;
-    const agree = spread === null ? null : spread === 0 ? "两个气象模型结论一致" : spread === 1 ? "两个气象模型相差 1 级" : "两个气象模型分歧较大，参考价值偏低";
     const all = ev ? comboKeys(meta).map((k) => gradeOf(ev, k)).filter((g) => g !== null && g !== undefined) : [];
     const methodsAgree = all.length > 1 ? Math.max(...all) - Math.min(...all) : null;
     const thumb = cam.latest_frame?.url
@@ -202,9 +198,8 @@ export async function mount(root, params, nav) {
         ? [
             el("p.small", `${dayLabel(grp.event_date)} ${EVENT_LONG[grp.event]} ${jstTime(ev.event_utc)}`),
             el("div.row", gradeBadge(gradeOf(ev), { big: true }), el("span.small.muted", comboName(meta, state.combo))),
-            el("p.small.muted", agree),
-            factors(method, model, ev, grp.event),
-            el("h3", "六种推测"),
+            factors(state.combo, ev, grp.event),
+            el("h3", "三种推测"),
             comboTable(meta, (key) => gradeBadge(gradeOf(ev, key), { label: false }), { selected: state.combo, onPick: setCombo }),
             el(
               "p.small.muted",
@@ -232,50 +227,40 @@ export async function mount(root, params, nav) {
   return { update: apply, unmount: () => map.remove() };
 }
 
-/** 所选方法的分项：用 4 格表示好坏，不显示云量数值。model 为 avg 时取两个气象模型的平均。 */
-function factors(method, model, ev, event) {
-  const models = model === "avg" ? ["jma_msm", "ecmwf_ifs"] : [model];
-  const parts = models.map((x) => ev?.extras?.[`${method}.${x}`]).filter(Boolean);
-  const avg = (k, f = (x) => x) => {
-    const xs = parts.map((p) => p[k]).filter((x) => x !== null && x !== undefined);
-    return xs.length ? f(xs.reduce((a, b) => a + b, 0) / xs.length) : null;
-  };
-  const MODEL_SHORT = { jma_msm: "MSM", ecmwf_ifs: "ECMWF" };
-  const each = (fn) =>
-    models
-      .map((x) => [x, ev?.extras?.[`${method}.${x}`]])
-      .filter(([, p]) => p)
-      .map(([x, p]) => (models.length > 1 ? `${MODEL_SHORT[x]}：${fn(p)}` : fn(p)))
-      .join("；");
-  if (!parts.length) return el("p.small.muted", "这个组合这次没有结果（气象模型的数据缺失）。");
+/** 所选方法的分项：用 4 格表示好坏，不显示云量数值。 */
+function factors(combo, ev, event) {
+  const method = combo.split(".")[0];
+  const p = ev?.extras?.[combo];
+  if (!p) return el("p.small.muted", "这种方法这次没有结果（气象模型的数据缺失）。");
+  const part = (k, f = (x) => x) => (p[k] === null || p[k] === undefined ? null : f(p[k]));
   if (method === "sunsetglow") {
     const word = event === "sunrise" ? ["日出前", "日出后"] : ["日落后", "日落前"];
     const when = (m) => (m === null || m === undefined ? "—" : m >= 0 ? `${word[0]} ${m} 分` : `${word[1]} ${-m} 分`);
     return el(
       "ul.small",
       { "aria-label": "sunsetglow 式的推测细节" },
-      el("li", "云会发光多久：", each((p) => (p.duration_min ? `约 ${p.duration_min} 分钟` : "几乎不发光"))),
-      el("li", "最好看的时刻：", each((p) => (p.duration_min ? when(p.peak_min) : "—"))),
-      el("li", "颜色偏：", each((p) => p.hue || "—")),
+      el("li", "云会发光多久：", p.duration_min ? `约 ${p.duration_min} 分钟` : "几乎不发光"),
+      el("li", "最好看的时刻：", p.duration_min ? when(p.peak_min) : "—"),
+      el("li", "颜色偏：", p.hue || "—"),
     );
   }
   const rows =
     method === "skyglow"
       ? [
-          ["有云当「画布」", "低、中、高三层云按高度和是否还照得到太阳加权", avg("canvas")],
-          ["太阳方向地平线没被低云挡住", "太阳一侧几百公里内的低云多，阳光就进不来", avg("horizon")],
-          ["空气通透", "能见度、湿度、降水和气溶胶：越通透颜色越干净", avg("purity")],
+          ["有云当「画布」", "低、中、高三层云按高度和是否还照得到太阳加权", part("canvas")],
+          ["太阳方向地平线没被低云挡住", "太阳一侧几百公里内的低云多，阳光就进不来", part("horizon")],
+          ["空气通透", "能见度、湿度、降水和气溶胶：越通透颜色越干净", part("purity")],
         ]
       : [
-          ["高处有云当「画布」", "中高云被低角度的阳光从下面照亮才会变色；没有云就没有火烧云", avg("canvas", (x) => Math.min(1, x / CANVAS_SATURATION))],
-          ["云层有缝隙", "满天都是云时阳光透不进来，云只是一片灰", avg("gaps", (x) => (x - GAPS_FLOOR) / (1 - GAPS_FLOOR))],
-          ["太阳方向没有云挡光", "太阳那一侧远处的云会把掠射的阳光挡住，云就染不上色", avg("path_clear")],
-          ["相机附近视野通透", "头顶的低云会挡住看向高处的视线", avg("view")],
+          ["高处有云当「画布」", "中高云被低角度的阳光从下面照亮才会变色；没有云就没有火烧云", part("canvas", (x) => Math.min(1, x / CANVAS_SATURATION))],
+          ["云层有缝隙", "满天都是云时阳光透不进来，云只是一片灰", part("gaps", (x) => (x - GAPS_FLOOR) / (1 - GAPS_FLOOR))],
+          ["太阳方向没有云挡光", "太阳那一侧远处的云会把掠射的阳光挡住，云就染不上色", part("path_clear")],
+          ["相机附近视野通透", "头顶的低云会挡住看向高处的视线", part("view")],
         ];
   return el(
     "div",
     { "aria-label": "影响指数的因素" },
-    method === "skyglow" ? el("p.small.muted", "按原版公式算的成霞概率：", each((p) => pct(p.prob))) : null,
+    method === "skyglow" ? el("p.small.muted", "按原版公式算的成霞概率：", pct(p.prob)) : null,
     rows.map(([name, hint, x]) => {
       const level = x === null ? null : Math.round(x * 4);
       const word = level === null ? "—" : level >= 3 ? "好" : level >= 2 ? "一般" : "差";

@@ -92,7 +92,7 @@ export async function mount(root, params, nav) {
             `现在有 ${acc.n} 个事件同时有推测和实况，至少要 ${board.min_samples} 个才好比较；下面的数字只是先看看。`,
           ),
       el("p.small.muted", "每格是推测等级和实况等级平均相差多少级（0–4 级制），越小越好，条越短越好；粗体是目前最好的。"),
-      comboTable(meta, cell, { label: "各推测与实况的平均差" }),
+      comboTable(meta, cell, { label: "各推测与实况的平均差", column: "平均差（级）" }),
       el(
         "p.small.muted",
         "对照组「只看云量」：",
@@ -138,7 +138,7 @@ export async function mount(root, params, nav) {
         ),
         el(
           "p.small.muted",
-          "三种方法：本站基线、按 Skyglow 和 sunsetglow 两个开源项目的方法在本站重写的对照组；各自用气象厅 MSM 和 ECMWF 两个气象模型各算一次，「两模式平均」是两者的指数取平均。三种方法的指数刻度不同，偏差和平均差按换算后的 0–4 级算，AUC 和排序相关只看各自指数的排序。实况以人工打分优先，其次是 Claude 打分；看不清的事件和关掉的相机不计入。",
+          "三种方法：本站基线、按 Skyglow 和 sunsetglow 两个开源项目的方法在本站重写的对照组，都用 ECMWF 的数据计算。三种方法的指数刻度不同，偏差和平均差按换算后的 0–4 级算，AUC 和排序相关只看各自指数的排序。实况以人工打分优先，其次是 Claude 打分；看不清的事件和关掉的相机不计入。",
         ),
       ),
     );

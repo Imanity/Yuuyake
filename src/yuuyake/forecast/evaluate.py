@@ -3,7 +3,8 @@
 - 事件键：``(camera_id, event_date, event)``；
 - 每个事件取一次发布：在指定时效区间内、离事件最近的那次（same-day: 0–12 小时，day-ahead: 12–36 小时）；
   同一发布时刻有原始和重做两份存档时取一份（issue.best_per_issue）；
-- 方法：``方法.气象模型``（yuuyake.jma_msm、…、sunsetglow.avg），加上只看云量的 naive.avg，见 methods.flat；
+- 方法：``方法.气象模型``（yuuyake.ecmwf_ifs、…），加上只看云量的 naive.ecmwf_ifs，见 methods.flat；
+  2026-12-22 以前的存档还有 MSM（jma_msm）和两模型平均（avg），照样列出，样本数各自计；
 - 标签：视觉大模型标签，同一事件取最后写入的一条（重标后以新手册为准），只用 ``usable`` 为真的；
   同一事件有多个模型的标签时，按 ``--label-model`` 选一个；
 - 相机：默认只用参与统计的相机（网页上的手动开关优先，其次相机档案，见 labeling.profile），

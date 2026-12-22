@@ -4,8 +4,10 @@
 - skyglow：按 Skyglow 的方法独立复现（forecast/skyglow.py），物理分项 + 原作者在上海标定的岭回归；
 - sunsetglow：按 sunsetglow 的方法独立复现（forecast/sunsetglow.py），沿太阳方位的截面光线追踪。
 
-每种方法在每个气象模型（jma_msm、ecmwf_ifs）上各给一个结果：``value`` 是方法自己的连续指数（刻度各不相同，
-只用来排序和算 AUC），``grade`` 是换算到本站 0–4 级的等级。``avg`` 是两个模型的指数取平均后再换算等级。
+每种方法在每个气象模型上各给一个结果：``value`` 是方法自己的连续指数（刻度各不相同，
+只用来排序和算 AUC），``grade`` 是换算到本站 0–4 级的等级。
+2026-12-22 起只用 ECMWF 发布。更早的存档里还有 MSM（jma_msm）的结果，这时另给 ``avg``：两个模型的指数取平均后
+再换算等级。只有一个模型时不给 ``avg``，免得评估时把两种口径混在一起。
 """
 
 from __future__ import annotations
@@ -53,7 +55,7 @@ def average(method: str, per_model: dict[str, dict]) -> dict:
 
 
 def flat(ev: dict) -> dict[str, dict]:
-    """平铺成 ``方法.模型``：yuuyake.jma_msm、…、yuuyake.avg、…，再加只看云量的 naive.avg。"""
+    """平铺成 ``方法.模型``：yuuyake.ecmwf_ifs、…，再加只看云量的 naive.ecmwf_ifs；存档里有两个模型时另给各自的 avg。"""
     guesses = event_guesses(ev)
     out: dict[str, dict] = {}
     for method in METHODS:
@@ -62,11 +64,13 @@ def flat(ev: dict) -> dict[str, dict]:
             continue
         for model, v in per.items():
             out[f"{method}.{model}"] = v
-        out[f"{method}.{AVG}"] = average(method, per)
-    naive = [v.get("naive") for v in (guesses.get("yuuyake") or {}).values() if v and v.get("naive") is not None]
-    if naive:
-        n = mean(naive)
-        out[f"{NAIVE}.{AVG}"] = {"value": round(n, 3), "grade": baseline.grade_of(n)}
+        if len(per) > 1:
+            out[f"{method}.{AVG}"] = average(method, per)
+    naive = {m: v["naive"] for m, v in (guesses.get("yuuyake") or {}).items() if m in MODEL_KEYS and v and v.get("naive") is not None}
+    if len(naive) > 1:
+        naive[AVG] = mean(naive.values())
+    for model, n in naive.items():
+        out[f"{NAIVE}.{model}"] = {"value": round(n, 3), "grade": baseline.grade_of(n)}
     return out
 
 

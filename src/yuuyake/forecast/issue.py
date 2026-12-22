@@ -70,7 +70,7 @@ def attribution(models) -> str:
 
 @dataclass(frozen=True)
 class ForecastConfig:
-    models: tuple[str, ...] = ("jma_msm", "ecmwf_ifs")
+    models: tuple[str, ...] = ("ecmwf_ifs",)
     methods: tuple[str, ...] = ("yuuyake", "skyglow", "sunsetglow")
     distances_km: tuple[float, ...] = (0, 25, 50, 100, 200, 300)
     section_km: tuple[float, ...] = (-300, -200, -150, -100, -50, 0, 50, 100, 150, 200, 300, 400, 500, 600, 700)

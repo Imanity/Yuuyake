@@ -171,7 +171,8 @@ export function seg(options, value, onPick, label) {
 }
 
 // ---- 方法 × 气象模型 -----------------------------------------------------------
-// 键是「方法.模型」：yuuyake.jma_msm、skyglow.avg……；清单（名字、默认）由接口里的 methods 给出。
+// 键是「方法.模型」：yuuyake.ecmwf_ifs、skyglow.ecmwf_ifs……；清单（名字、默认）由接口里的 methods 给出。
+// 现在只有一个气象模型：按钮和名字里都不出现模型，表格只有一列。
 
 export function validCombo(meta, key) {
   if (!meta || !key) return false;
@@ -184,33 +185,34 @@ export function comboName(meta, key, { short = false } = {}) {
   if (key === meta.calibrated?.key) return meta.calibrated.name;
   const [m, x] = key.split(".");
   const mm = meta.methods.find((k) => k.key === m);
+  if (meta.models.length === 1) return mm?.name ?? m;
   const xx = meta.models.find((k) => k.key === x);
   return `${mm?.name ?? m}${short ? " " : " · "}${xx?.name ?? x}`;
 }
 
-/** 两排分段按钮：方法、气象模型。 */
+/** 分段按钮：方法；有多个气象模型时再加一排模型。 */
 export function comboPicker(meta, key, onPick) {
   const [method, model] = key.split(".");
   return el(
     "div.combo",
     el("div.row", el("span.small.muted", "方法"), seg(meta.methods.map((m) => [m.key, m.name]), method, (m) => onPick(`${m}.${model}`), "推测方法")),
-    el("div.row", el("span.small.muted", "模型"), seg(meta.models.map((m) => [m.key, m.name]), model, (x) => onPick(`${method}.${x}`), "气象模型")),
+    meta.models.length > 1 && el("div.row", el("span.small.muted", "模型"), seg(meta.models.map((m) => [m.key, m.name]), model, (x) => onPick(`${method}.${x}`), "气象模型")),
   );
 }
 
-/** 行是方法、列是气象模型的小表；cell(key) 给格子内容，点格子可以切换当前组合。 */
-/** 表里的组合（方法 × 气象模型，含两模式平均），不含云量对照等额外项。 */
+/** 表里的组合（方法 × 气象模型），不含云量对照等额外项。 */
 export function comboKeys(meta) {
   return meta.methods.flatMap((m) => meta.models.map((x) => `${m.key}.${x.key}`));
 }
 
-export function comboTable(meta, cell, { selected = null, onPick = null, label = "三种方法 × 两个气象模型" } = {}) {
+/** 行是方法、列是气象模型的小表；cell(key) 给格子内容，点格子可以切换当前组合。只有一个模型时列名用 column。 */
+export function comboTable(meta, cell, { selected = null, onPick = null, label = "各方法的推测", column = "推测" } = {}) {
   return el(
     "div.tablewrap",
     el(
       "table.combo-table",
       { "aria-label": label },
-      el("thead", el("tr", el("th", "方法"), meta.models.map((x) => el("th", x.name)))),
+      el("thead", el("tr", el("th", "方法"), meta.models.map((x) => el("th", meta.models.length > 1 ? x.name : column)))),
       el(
         "tbody",
         meta.methods.map((m) =>

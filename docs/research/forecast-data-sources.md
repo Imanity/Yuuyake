@@ -41,6 +41,12 @@
 
 另外，Single Runs 存档比 Forecast API 晚到：12/12 12 UTC 的 GFS 在 20:22 UTC 时 Forecast API 早已可取，Single Runs 还返回「No data is available」。所以发布时如果最新一次运行取不到，就退回上一个周期，并在存档里记下实际用的是哪一次。
 
+2026-12-22 补充（同一天起线上不再用 MSM，见 [analysis-2026-12-22.md](analysis-2026-12-22.md)）：
+
+- MSM 在 Single Runs 里比 4 小时的保守延迟还晚一点：起报后 4.0 小时取不到，4.25 小时可以取到（实测一次）。所以 12/13 以来取到 MSM 的每次实时发布，用的都是再早 3 小时的那次运行。
+- MSM 的历史运行保留得很久：2026-10-01 的运行仍能取回。
+- 12/20 16 UTC 的发布，MSM 最新两次运行都返回「The requested model run is not available」，整组缺失；ECMWF 正常。
+
 ### 云量的含义
 
 - JMA MSM 的低 / 中 / 高云量是模式原生的（低云 3 km 以下，中云 3–8 km，高云 8 km 以上）。

@@ -7,7 +7,7 @@
   collect prune      按保留策略删除过期原图（常驻服务每天自动执行）
   catalog build-jma  从气象厅重建相机目录
   catalog list       列出相机及朝向
-  forecast issue     发布一次推测（本站基线、Skyglow 式、sunsetglow 式 × MSM、ECMWF）并存档
+  forecast issue     发布一次推测（本站基线、Skyglow 式、sunsetglow 式，用 ECMWF）并存档
   forecast backfill  按历史发布时刻补算推测（只用当时已可用的模式运行）
   forecast redo      方法改版后重算旧的发布（另存，原存档保留）
   forecast show      查看最近一次发布的结果
@@ -337,14 +337,14 @@ def cmd_forecast_show(args, settings: Settings) -> int:
     names = {c.id: c for c in _cameras(settings)}
     print(f"{path.name}  发布 {doc['issued_utc']}  ({doc['kind']})  " + "  ".join(f"{k}={v}" for k, v in versions(doc).items()))
     rows = [e for e in doc["events"] if not args.event or e["event"] == args.event]
-    rows.sort(key=lambda e: -((flat(e).get("yuuyake.avg") or {}).get("value") or -1))
+    rows.sort(key=lambda e: -((flat(e).get("yuuyake.ecmwf_ifs") or {}).get("value") or -1))
     for e in rows[: args.top]:
         cam = names.get(e["camera_id"])
         f = flat(e)
         when = datetime.fromisoformat(e["event_utc"].replace("Z", "+00:00")).astimezone(JST)
-        cells = "  ".join(f"{m[:4]} {_grade_cell(f, m + '.jma_msm')}/{_grade_cell(f, m + '.ecmwf_ifs')}" for m in METHODS)
+        cells = "  ".join(f"{m[:4]} {_grade_cell(f, m + '.ecmwf_ifs')}" for m in METHODS)
         print(f"{e['code']} {e['event']:7s} {when:%m-%d %H:%M}  {cells}  {cam.name if cam else ''}")
-    print("每格是 MSM/ECMWF 的等级（0–4）")
+    print("每格是各方法用 ECMWF 算出的等级（0–4）")
     print(f"来源：{doc['attribution']}")
     return 0
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Yuuyake 预报发布（01:00、13:00 JST；此时 MSM 前一时次已可取，覆盖之后 24 小时的日出日落）
+Description=Yuuyake 预报发布（01:00、13:00 JST；覆盖之后 24 小时的日出日落）
 
 [Timer]
 OnCalendar=*-*-* 01:00:00 Asia/Tokyo

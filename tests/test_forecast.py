@@ -304,7 +304,7 @@ class MethodsTest(unittest.TestCase):
         f = methods.flat(old)
         self.assertEqual(f["yuuyake.jma_msm"]["value"], 0.5)
         self.assertEqual((f["yuuyake.avg"]["value"], f["yuuyake.avg"]["grade"], f["yuuyake.avg"]["spread"]), (0.4, 2, 1))
-        self.assertEqual(f["naive.avg"]["value"], 0.5)
+        self.assertEqual((f["naive.avg"]["value"], f["naive.ecmwf_ifs"]["value"]), (0.5, 0.6))
         self.assertNotIn("skyglow.avg", f)
         self.assertEqual(methods.versions({"method": "baseline-v0"}), {"yuuyake": "baseline-v0"})
 
@@ -313,7 +313,11 @@ class MethodsTest(unittest.TestCase):
                           "skyglow": {"jma_msm": {"value": None, "grade": None}}}}  # fmt: skip
         f = methods.flat(ev)
         self.assertEqual((f["sunsetglow.avg"]["value"], f["sunsetglow.avg"]["grade"], f["sunsetglow.avg"]["spread"]), (0.7, 1, 2))
-        self.assertEqual(f["skyglow.avg"], {"value": None, "grade": None, "spread": None})
+        self.assertNotIn("skyglow.avg", f)  # 只有一个模型，不给平均
+
+    def test_single_model_has_no_average(self):
+        ev = {"guesses": {m: {"ecmwf_ifs": {"value": 0.3, "grade": 2, "naive": 0.4}} for m in methods.METHODS}}
+        self.assertEqual(set(methods.flat(ev)), {"yuuyake.ecmwf_ifs", "skyglow.ecmwf_ifs", "sunsetglow.ecmwf_ifs", "naive.ecmwf_ifs"})
 
 
 class IssueTest(unittest.TestCase):
@@ -322,7 +326,7 @@ class IssueTest(unittest.TestCase):
         self.data = Path(self.tmp.name)
         self.settings = make_settings(self.data)
         self.cam = make_camera()
-        self.cfg = ForecastConfig(models=("jma_msm", "ecmwf_ifs"))
+        self.cfg = ForecastConfig(models=("jma_msm", "ecmwf_ifs"))  # 线上只用 ECMWF；MSM 的取数代码留着给以后补算比较
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -372,6 +376,23 @@ class IssueTest(unittest.TestCase):
         self.assertTrue(path.name.endswith("20261212T1600Z.json.gz") and path.parent.name == "20261213")
         self.assertEqual(read_archive(path)["events"][1]["event"], "sunset")
         self.assertEqual(latest_archive(self.data), path)
+
+    def test_default_config_uses_ecmwf_only(self):
+        """仓库里的配置和代码默认值都只请求 ECMWF（和气溶胶），存档里没有 MSM，也没有平均。"""
+        self.assertEqual(ForecastConfig().models, ("ecmwf_ifs",))
+        cfg = load_forecast_config(env={})
+        self.assertEqual(cfg.models, ("ecmwf_ifs",))
+        t = datetime(2026, 12, 12, 16, 0, tzinfo=UTC)
+        self.assertEqual(set(estimate_calls([self.cam], self.settings, cfg, t)["calls_by_model"]), {"ecmwf_ifs", "aod"})
+        fake = FakeOpenMeteo()
+        doc = issue_forecast([self.cam], self.settings, cfg, OpenMeteo(fake), t, now=t)
+        self.assertEqual({q.get("models") for q in fake.requests}, {"ecmwf_ifs", "ecmwf_ifs025", None})
+        self.assertEqual(set(doc["models"]), {"ecmwf_ifs"})
+        self.assertNotIn("MSM", doc["attribution"])
+        for ev in doc["events"]:
+            f = methods.flat(ev)
+            self.assertEqual(set(f), {"yuuyake.ecmwf_ifs", "skyglow.ecmwf_ifs", "sunsetglow.ecmwf_ifs", "naive.ecmwf_ifs"})
+            self.assertTrue(all(v["value"] is not None for v in f.values()))
 
     def test_points_outside_msm_are_skipped(self):
         """知床附近的相机：日出方向 700 km 出了 MSM 范围。范围外的点不请求，当缺测处理，不能让整组请求失败。"""
@@ -464,7 +485,7 @@ class EvaluateTest(unittest.TestCase):
             settings = make_settings(data)
             cams = [make_camera(), make_camera(code="50302", lat=32.88, lon=131.06)]
             t = datetime(2026, 12, 12, 4, 0, tzinfo=UTC)  # 12/12 13:00 JST：当天日落（同日）和次日日出
-            cfg = ForecastConfig(models=("jma_msm",))
+            cfg = ForecastConfig()
             doc = issue_forecast(cams, settings, cfg, OpenMeteo(FakeOpenMeteo()), t, now=t)
             write_archive(data, doc)
             (data / "labels" / "vlm").mkdir(parents=True)
@@ -476,11 +497,12 @@ class EvaluateTest(unittest.TestCase):
             same_day = evaluate(data, "same-day")
             self.assertEqual(same_day["events_matched"], 2)
             self.assertEqual(same_day["base_rate_grade_ge2"], 0.5)
-            self.assertIn("yuuyake.avg", same_day["methods"])
-            self.assertIn("sunsetglow.jma_msm", same_day["methods"])
-            self.assertIn("mae_grade", same_day["methods"]["skyglow.avg"])
-            self.assertEqual(same_day["methods"]["skyglow.avg"]["mae_always_0"], 2.0)
-            self.assertIn("auc_grade_ge1", same_day["methods"]["yuuyake.avg"])
+            self.assertIn("yuuyake.ecmwf_ifs", same_day["methods"])
+            self.assertNotIn("yuuyake.avg", same_day["methods"])
+            self.assertIn("sunsetglow.ecmwf_ifs", same_day["methods"])
+            self.assertIn("mae_grade", same_day["methods"]["skyglow.ecmwf_ifs"])
+            self.assertEqual(same_day["methods"]["skyglow.ecmwf_ifs"]["mae_always_0"], 2.0)
+            self.assertIn("auc_grade_ge1", same_day["methods"]["yuuyake.ecmwf_ifs"])
             self.assertEqual(evaluate(data, "day-ahead")["events_matched"], 0)
             # 相机档案判为长焦的相机不参与（--all-cameras 时参与）；手动开关优先
             with (data / "labels" / "vlm" / "profiles.jsonl").open("w", encoding="utf-8") as f:
