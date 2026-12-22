@@ -32,7 +32,7 @@ src/yuuyake/          Python 包（src 布局，部署时用 PYTHONPATH=src，�
 config/collector.toml 采集器配置
 config/forecast.toml  预报发布配置（模式、取点距离）
 config/labeling.toml  弱标签配置（模型、思考深度、每事件帧数）
-web/                  网页前端：原生 JS 模块 + Leaflet（vendor/），无构建步骤
+web/                  网页前端：原生 JS 模块 + Leaflet（vendor/），无构建步骤；js/glow.js、point.js 是推测方法的浏览器版
 config/cameras/       相机目录：<source>.json 由脚本生成勿手改；<source>_overrides.json 人工维护
 deploy/               systemd 单元、部署脚本、Remote Dashboard 登记片段
 tests/                unittest 测试（不访问网络）
@@ -46,6 +46,7 @@ docs/                 规划、设计、进度、运维与调研文档
 - 日志用 `logging`，库代码不 `print`；不在日志里写凭据或个人信息。
 - CLI 统一走 `python -m yuuyake <命令>`，新功能加子命令，不另起散落脚本；一次性调研脚本放 `tools/` 并在文件头说明用途。
 - 测试：`python -m unittest discover -s tests -t tests`（也兼容 pytest）。测试不得访问网络，用 `tests/helpers.py` 的 `FakeClient` 和合成 JPEG。改行为就补测试；部署脚本会在 VM 上先跑测试，失败即回滚。
+- 推测方法有两份：`src/yuuyake/forecast/`（为准）和 `web/js/glow.js`、`point.js`（点地图推测用）。改方法、取点或 `config/forecast.toml` 时两边一起改，`tests/test_point.py` 会用 Node 逐项比对。
 
 ## 访问上游（合规底线）
 

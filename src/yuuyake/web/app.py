@@ -29,9 +29,11 @@ ATTRIBUTION = {
     "open_meteo": "Weather data by Open-Meteo.com",
     "map": "地図：国土地理院",
 }
+# connect-src 里的 Open-Meteo：点地图推测时由浏览器直接取数（web/js/point.js），不经过本站
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: https://cyberjapandata.gsi.go.jp; connect-src 'self'; "
+    "img-src 'self' data: https://cyberjapandata.gsi.go.jp; "
+    "connect-src 'self' https://single-runs-api.open-meteo.com https://air-quality-api.open-meteo.com; "
     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 )
 MAX_BODY = 16 * 1024

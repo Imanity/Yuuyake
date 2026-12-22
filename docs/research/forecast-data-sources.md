@@ -13,6 +13,8 @@
 
 ## Open-Meteo 细节
 
+- **浏览器可以直接调用**：Single Runs 和 Air Quality 两个接口都返回 `access-control-allow-origin: *`，`X-RateLimit-*` 响应头也对脚本可见（2026-12-22 核实）。额度按访客的 IP 计。网页的点地图推测用的就是这种方式。
+
 | 项目 | 核实结果 |
 | --- | --- |
 | Forecast API | 实时；`models=` 可一次取多个模式；`start_hour` / `end_hour` 可裁剪时段；支持 POST |

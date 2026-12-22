@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -282,7 +283,12 @@ class WebTest(unittest.TestCase):
         self.assertNotIn(b"{{REV}}", body)
         for k in ("Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options"):
             self.assertIn(k, r.headers)
-        self.assertIn("https://cyberjapandata.gsi.go.jp", r.headers["Content-Security-Policy"])
+        csp = r.headers["Content-Security-Policy"]
+        self.assertIn("https://cyberjapandata.gsi.go.jp", csp)
+        # 点地图推测由浏览器直接取数：point.js 用到的地址都要放行，此外不放行别的
+        urls = re.findall(r'"(https://[^/"]+)/', (ROOT / "web/js/point.js").read_text(encoding="utf-8"))
+        connect = next(d.split()[1:] for d in csp.split("; ") if d.startswith("connect-src"))
+        self.assertEqual(sorted(connect), sorted(["'self'", *urls]))
         self.assertEqual(self.get("/", **{"If-None-Match": r.headers["ETag"]})[0].status, 304)
         r, _ = self.get("/js/main.js", **{"Accept-Encoding": "gzip"})
         self.assertEqual((r.status, r.headers["Content-Encoding"]), (200, "gzip"))

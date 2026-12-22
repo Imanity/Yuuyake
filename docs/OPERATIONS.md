@@ -249,4 +249,6 @@ YUUYAKE_DATA_DIR=~/.local/share/yuuyake PYTHONPATH=src python3 -m yuuyake collec
 | 登录提示「尝试次数过多」 | 同一 IP 10 分钟内输错 5 次，等 10 分钟 |
 | 打分提示「来源不正确」 | nginx 没把带端口的 Host 传过来，检查 `/etc/nginx/conf.d/yuuyake.conf` 里的 `proxy_set_header Host $http_host;` |
 | 登录提示「还没有配置访问密钥」 | `/etc/yuuyake/web.env` 不在或为空：再部署一次会生成 |
+| 点地图推测说「连不上 Open-Meteo」 | 请求由访客的浏览器直接发出，和 VM 无关：检查访客的网络、拦截插件，以及 CSP 的 `connect-src` |
+| 点地图推测说「免费额度用完了」 | 是访客自己 IP 的额度（每分钟 600、每天 10,000 次），过一会儿再试；不影响定时发布 |
 | 地图没有底图 | 浏览器到国土地理院瓦片的请求被拦截；检查 CSP 的 `img-src` 和网络 |

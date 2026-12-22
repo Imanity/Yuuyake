@@ -86,6 +86,34 @@ export function cameraLayer(map, cameras, { onSelect, tooltip }) {
   };
 }
 
+/** 用户在地图上点的位置：一枚图钉，颜色是推测等级，上方常显一行文字。onPick(lat, lng) 在单击空白处时调用。 */
+export function pointPin(map, onPick) {
+  let pin = null;
+  let timer = null;
+  // 双击是放大地图：等一下，确认不是双击再算
+  map.on("click", (e) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => onPick(e.latlng.lat, e.latlng.lng), 260);
+  });
+  map.on("dblclick", () => clearTimeout(timer));
+  map.on("unload", () => clearTimeout(timer));
+  return {
+    show([lat, lng], { grade = null, text }) {
+      if (!pin) {
+        pin = L.marker([lat, lng], { icon: L.divIcon({ className: "pin", html: el("i"), iconSize: [26, 26], iconAnchor: [13, 31] }), interactive: false, keyboard: false, zIndexOffset: 1000 }).addTo(map);
+        pin.bindTooltip("", { permanent: true, direction: "top", offset: [0, -32], opacity: 1 });
+      }
+      pin.setLatLng([lat, lng]);
+      pin.setTooltipContent(el("b", text));
+      pin.getElement().style.setProperty("--pin", gradeColor(grade, { forMap: true }) || "#ffffff");
+    },
+    hide() {
+      pin?.remove();
+      pin = null;
+    },
+  };
+}
+
 export function mapTooltip(cam, line) {
   return el("div", el("b", cam.name), el("br"), line);
 }
