@@ -1,11 +1,15 @@
+import io
 import json
 import math
 import tempfile
 import unittest
 import urllib.parse
+from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from helpers import ROOT, make_camera, make_settings
 
@@ -199,29 +203,52 @@ class BaselineTest(unittest.TestCase):
         self.assertEqual(self.score(0, 0, 0).grade, 0)  # 没有画布
         self.assertEqual(self.score(100, 50, 50).grade, 0)  # 低云满天：挡光又挡视线
 
-    def test_mid_high_canvas_with_clear_path_is_good(self):
-        good = self.score(0, 40, 40)
-        self.assertGreaterEqual(good.grade, 3)
-        blocked = baseline.score_path(self.D, [0, 0, 0, 90, 90, 90], [40] * 6, [40] * 6, [50] * 6)
-        self.assertLess(blocked.glow, good.glow)  # 远处的低云挡住光路
+    def test_canvas_with_clear_path_is_good(self):
+        near = [40, 40, 40, 0, 0, 0]
+        good = baseline.score_path(self.D, [0] * 6, near, near, [50] * 6)
+        self.assertEqual(good.grade, 4)
+        for low, mid, high in ((90, 0, 0), (0, 90, 0), (0, 0, 90)):  # 远处哪一层云多都会挡光
+            far = baseline.score_path(self.D, [0, 0, 0] + [low] * 3, near[:3] + [mid] * 3, near[:3] + [high] * 3, [50] * 6)
+            self.assertLess(far.glow, good.glow)
+
+    def test_a_little_cloud_is_enough_and_low_cloud_counts(self):
+        """v2：附近有 15% 的云就算够；低云也算画布，但头顶的低云同时挡视线。"""
+        some = baseline.score_path(self.D, [0] * 6, [15, 15, 15, 0, 0, 0], [0] * 6, [15] * 6)
+        more = baseline.score_path(self.D, [0] * 6, [60, 60, 60, 0, 0, 0], [0] * 6, [60] * 6)
+        self.assertAlmostEqual(some.glow, 1.0)
+        self.assertAlmostEqual(more.glow, some.glow)
+        low = baseline.score_path(self.D, [20, 20, 20, 0, 0, 0], [0] * 6, [0] * 6, [20] * 6)
+        self.assertAlmostEqual(low.glow, 0.8)
+
+    def test_v2_worked_example(self):
+        """手算一例，参数或算式变了就会不一致。"""
+        s = baseline.score_path(self.D, [10, 10, 10, 20, 20, 60], [0] * 6, [0, 0, 0, 40, 40, 40], [95, 95, 95, None, None, None])
+        blocks = [1 - 0.9 * 0.8, 1 - 0.9 * 0.8, 1 - 0.7 * 0.8]
+        path = 1 - (0.5 * max(blocks) + 0.5 * sum(blocks) / 3)
+        self.assertAlmostEqual(s.path_clear, path)
+        self.assertAlmostEqual(s.glow, (0.10 / 0.15) * (1 - 0.65 * (0.10 / 0.15)) * path * 0.9)
+        self.assertEqual([baseline.grade_of(x) for x in (0.09, 0.1, 0.5, 0.75, 0.9)], [0, 1, 2, 3, 4])
 
     def test_missing_values_give_none(self):
         s = baseline.score_path(self.D, [None] * 6, [40] * 6, [40] * 6, [50] * 6)
         self.assertIsNone(s.glow)
 
     def test_overcast_mid_high_is_poor(self):
-        """2026-12-13 的情形：中高云满天、一直延伸到太阳方向 300 km 以外。v0 打成 3–4 级，v1 应该很低。"""
+        """2026-12-13 的情形：中高云满天、一直延伸到太阳方向 300 km 以外。v0 打成 3–4 级，v1 起应该很低。"""
         n = len(self.D)
         overcast = baseline.score_path(self.D, [5] * n, [95] * n, [95] * n, [100, 100, 100, None, None, None])
         self.assertLessEqual(overcast.grade, 1)
         self.assertAlmostEqual(overcast.gaps, baseline.OVERCAST[1])
         broken = baseline.score_path(self.D, [5] * n, [50, 50, 50, 10, 10, 10], [40] * n, [60, 60, 60, None, None, None])
-        self.assertGreaterEqual(broken.grade, 3)
+        self.assertGreaterEqual(broken.grade, 2)
+        edge = baseline.score_path(self.D, [5] * n, [95, 95, 95, 0, 0, 0], [95, 95, 95, 0, 0, 0], [100, 100, 100, None, None, None])
+        self.assertGreater(edge.glow, 10 * overcast.glow)  # 头顶满天云、天边开缝
 
     def test_far_block_weights_layers(self):
         self.assertEqual(baseline.far_block(0, 0, 0), 0.0)
-        self.assertGreater(baseline.far_block(0.8, 0, 0), baseline.far_block(0, 0.8, 0))
+        self.assertGreater(baseline.far_block(0, 0.8, 0), baseline.far_block(0.8, 0, 0))
         self.assertGreater(baseline.far_block(0, 0.8, 0), baseline.far_block(0, 0, 0.8))
+        self.assertAlmostEqual(baseline.far_block(1, 1, 1), 1.0)
 
 
 class SkyglowTest(unittest.TestCase):
@@ -303,7 +330,7 @@ class MethodsTest(unittest.TestCase):
         old = {"scores": {"jma_msm": {"glow": 0.5, "grade": 3, "naive": 0.4}, "ecmwf_ifs": {"glow": 0.3, "grade": 2, "naive": 0.6}}}
         f = methods.flat(old)
         self.assertEqual(f["yuuyake.jma_msm"]["value"], 0.5)
-        self.assertEqual((f["yuuyake.avg"]["value"], f["yuuyake.avg"]["grade"], f["yuuyake.avg"]["spread"]), (0.4, 2, 1))
+        self.assertEqual((f["yuuyake.avg"]["value"], f["yuuyake.avg"]["grade"], f["yuuyake.avg"]["spread"]), (0.4, 1, 1))
         self.assertEqual((f["naive.avg"]["value"], f["naive.ecmwf_ifs"]["value"]), (0.5, 0.6))
         self.assertNotIn("skyglow.avg", f)
         self.assertEqual(methods.versions({"method": "baseline-v0"}), {"yuuyake": "baseline-v0"})
@@ -369,7 +396,9 @@ class IssueTest(unittest.TestCase):
         for m in ("yuuyake", "skyglow", "sunsetglow"):
             for fam in ("jma_msm", "ecmwf_ifs"):
                 self.assertIsNotNone(ev["guesses"][m][fam]["value"], (m, fam))
-        self.assertGreaterEqual(ev["guesses"]["yuuyake"]["jma_msm"]["grade"], 2)
+        row = ev["inputs"]["jma_msm"]
+        want = baseline.score_path(list(self.cfg.distances_km), row["low"], row["mid"], row["high"], row["total"])
+        self.assertEqual((ev["guesses"]["yuuyake"]["jma_msm"]["value"], ev["guesses"]["yuuyake"]["jma_msm"]["grade"]), (round(want.glow, 3), 1))
         self.assertIn("hue", ev["guesses"]["sunsetglow"]["jma_msm"])
         path = write_archive(self.data, doc)
         self.assertEqual(path, archive_path(self.data, t))
@@ -439,6 +468,7 @@ class IssueTest(unittest.TestCase):
         new = rescore_baseline(v0, now=t + timedelta(days=1))
         self.assertEqual((new["schema"], new["methods"], new["calls"]), (2, {"yuuyake": baseline.VERSION}, 0.0))
         self.assertEqual(new["redo_of"]["methods"], {"yuuyake": "baseline-v0"})
+        self.assertEqual(rescore_baseline(new)["redo_of"], new["redo_of"])  # 再重做一次仍指向最初的存档
         self.assertEqual(new["kind"], "live")  # 重算不改变「当时是实时发布」
         self.assertLessEqual(new["events"][0]["guesses"]["yuuyake"]["jma_msm"]["grade"], 1)
         self.assertNotIn("scores", new["events"][0])
@@ -449,6 +479,38 @@ class IssueTest(unittest.TestCase):
         self.assertEqual(len(docs), 1)
         self.assertEqual(docs[0]["methods"], {"yuuyake": baseline.VERSION})
         self.assertEqual(best_per_issue([new, v0])[0], new)
+
+    def test_redo_baseline_keeps_other_methods_and_makes_no_calls(self):
+        """本站基线改版：三种方法的旧存档只重算本站基线，另外两种原样保留，不联网、不记用量。"""
+        from yuuyake import cli
+
+        row = {"low": [5] * 6, "mid": [40, 40, 40, 0, 0, 0], "high": [0] * 6, "total": [45, 45, 45, None, None, None]}
+        old = {
+            "schema": 2, "issued_utc": "2026-12-14T04:00:00Z", "created_utc": "2026-12-14T04:05:00Z", "kind": "live", "calls": 1800.0,
+            "methods": {"yuuyake": "baseline-v1", "skyglow": skyglow.VERSION, "sunsetglow": sunsetglow.VERSION},
+            "distances_km": [0, 25, 50, 100, 200, 300], "models": {"ecmwf_ifs": {"run_utc": "x", "calls": 1800, "feeds": {}}},
+            "events": [{"camera_id": "c", "code": "1", "event": "sunset", "event_date": "2026-12-14", "event_utc": "2026-12-14T07:30:00Z",
+                        "lead_h": 3.5, "aod": 0.1, "inputs": {"ecmwf_ifs": row},
+                        "guesses": {"yuuyake": {"ecmwf_ifs": {"value": 0.123, "grade": 1}},
+                                    "skyglow": {"ecmwf_ifs": {"value": 1.3, "grade": 2, "horizon": 0.7}},
+                                    "sunsetglow": {"ecmwf_ifs": {"value": 0.4, "grade": 1, "hue": "深红"}}}}],
+        }  # fmt: skip
+        original = write_archive(self.data, old)
+        before = original.read_bytes()
+        args = SimpleNamespace(since="2026-12-12", until=None, methods="yuuyake", dry_run=False, forecast_config=None)
+        with mock.patch.object(cli, "_forecast_api", side_effect=AssertionError("must not fetch")), redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.cmd_forecast_redo(args, self.settings), 0)
+        self.assertEqual(original.read_bytes(), before)
+        (doc,) = load_archives(self.data)
+        self.assertEqual(doc["methods"], {**old["methods"], "yuuyake": baseline.VERSION})
+        self.assertEqual(doc["redo_of"]["methods"], old["methods"])
+        got, was = doc["events"][0]["guesses"], old["events"][0]["guesses"]
+        self.assertEqual((got["skyglow"], got["sunsetglow"]), (was["skyglow"], was["sunsetglow"]))
+        self.assertEqual(got["yuuyake"]["ecmwf_ifs"]["value"], round(baseline.score_path(old["distances_km"], *row.values()).glow, 3))
+        self.assertEqual(spent_on(self.data, doc["created_utc"][:10]), 0.0)
+        with redirect_stdout(io.StringIO()) as out:  # 再跑一次没有事可做
+            cli.cmd_forecast_redo(args, self.settings)
+        self.assertEqual(out.getvalue(), "")
 
     def test_usage_ledger(self):
         doc = {"issued_utc": "2026-12-12T16:00:00Z", "created_utc": "2026-12-12T16:01:00Z", "calls": 3500.0}

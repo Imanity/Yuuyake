@@ -2,7 +2,7 @@
 // 三种方法（本站基线、Skyglow 式、sunsetglow 式）可以切换，都用 ECMWF 的数据算；
 // 等级都换算成同一套 0–4 级，排行按所选组合自己的指数排。
 // 点地图上的任意位置，可以推测那里：由浏览器直接向 Open-Meteo 取数并计算（point.js），不经过本站服务器。
-import { distanceKm, sunEvent } from "./glow.js";
+import { BASE, distanceKm, sunEvent } from "./glow.js";
 import { cameraLayer, createMap, gradeLine, mapTooltip, pointPin } from "./map.js";
 import { guessPoint, inArea, latestRun, nextEvent } from "./point.js";
 import {
@@ -27,8 +27,7 @@ import {
   validCombo,
 } from "./ui.js";
 
-const CANVAS_SATURATION = 0.6; // 与 forecast/baseline.py 一致
-const GAPS_FLOOR = 0.35; // 与 forecast/baseline.py 的 OVERCAST 一致：满天云时的最低系数
+const GAPS_FLOOR = BASE.overcast[1]; // 满天云时的最低系数
 const TOP_N = 12;
 const pointCache = new Map(); // 算过的位置：同一位置、同一次日出日落、同一次模式运行不重复取数
 
@@ -371,10 +370,10 @@ function factors(combo, ev, event) {
           ["空气通透", "能见度、湿度、降水和气溶胶：越通透颜色越干净", part("purity")],
         ]
       : [
-          ["高处有云当「画布」", "中高云被低角度的阳光从下面照亮才会变色；没有云就没有火烧云", part("canvas", (x) => Math.min(1, x / CANVAS_SATURATION))],
+          ["附近有云当「画布」", "云被低角度的阳光从下面照亮才会变色；有一点就够，没有云就没有火烧云", part("canvas", (x) => Math.min(1, x / BASE.saturation))],
           ["云层有缝隙", "满天都是云时阳光透不进来，云只是一片灰", part("gaps", (x) => (x - GAPS_FLOOR) / (1 - GAPS_FLOOR))],
           ["太阳方向没有云挡光", "太阳那一侧远处的云会把掠射的阳光挡住，云就染不上色", part("path_clear")],
-          ["附近视野通透", "头顶的低云会挡住看向高处的视线", part("view")],
+          ["附近视野通透", "头顶的低云会挡住视线，低云盖满时什么都看不到", part("view")],
         ];
   return el(
     "div",

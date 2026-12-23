@@ -25,6 +25,7 @@ METHODS = {
 MODEL_KEYS = ("jma_msm", "ecmwf_ifs")
 AVG = "avg"
 NAIVE = "naive"
+NAIVE_THRESHOLDS = (0.10, 0.25, 0.45, 0.65)  # 只看云量的对照自己的分档，不随本站基线改版
 
 
 def event_guesses(ev: dict) -> dict[str, dict[str, dict]]:
@@ -70,7 +71,7 @@ def flat(ev: dict) -> dict[str, dict]:
     if len(naive) > 1:
         naive[AVG] = mean(naive.values())
     for model, n in naive.items():
-        out[f"{NAIVE}.{model}"] = {"value": round(n, 3), "grade": baseline.grade_of(n)}
+        out[f"{NAIVE}.{model}"] = {"value": round(n, 3), "grade": sum(n >= t for t in NAIVE_THRESHOLDS)}
     return out
 
 

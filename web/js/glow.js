@@ -4,7 +4,7 @@
 //   yuuyake/solar.py、forecast/geometry.py、forecast/baseline.py、forecast/skyglow.py、forecast/sunsetglow.py。
 // 改了 Python 版的方法要同步改这里：tests/test_point.py 用 Node 跑这份代码，和 Python 版逐项比对。
 
-export const VERSIONS = { yuuyake: "baseline-v1", skyglow: "skyglow-repro-1", sunsetglow: "sunsetglow-repro-1" };
+export const VERSIONS = { yuuyake: "baseline-v2", skyglow: "skyglow-repro-1", sunsetglow: "sunsetglow-repro-1" };
 
 const R_EARTH = 6371.0;
 const rad = (d) => (d * Math.PI) / 180;
@@ -100,7 +100,7 @@ export function distanceKm(lat1, lon1, lat2, lon2) {
 
 // ---- 本站基线（baseline.py）-----------------------------------------------------------
 
-const BASE = { grades: [0.1, 0.25, 0.45, 0.65], saturation: 0.6, nearKm: 50, farKm: [100, 300], mid: 0.7, high: 0.2, overcast: [0.85, 0.35] };
+export const BASE = { grades: [0.1, 0.5, 0.75, 0.9], saturation: 0.15, nearKm: 50, farKm: [100, 300], low: 0.5, mid: 1, high: 0.5, view: 1, overcast: [0.85, 0.35] };
 
 /** 沿太阳方向各距离上的分层云量（%，可以缺）；第 0 个是观测点。 */
 export function baseline(distances, rows) {
@@ -109,18 +109,18 @@ export function baseline(distances, rows) {
   const idx = distances.map((_, i) => i);
   const near = idx.filter((i) => distances[i] <= BASE.nearKm);
   const far = idx.filter((i) => distances[i] >= BASE.farKm[0] && distances[i] <= BASE.farKm[1]);
-  const mh = near.filter((i) => has(mid[i]) && has(high[i])).map((i) => 1 - (1 - mid[i]) * (1 - high[i]));
+  const cover = near.filter((i) => has(low[i]) && has(mid[i]) && has(high[i])).map((i) => 1 - (1 - low[i]) * (1 - mid[i]) * (1 - high[i]));
   const blocks = far
     .filter((i) => has(low[i]))
-    .map((i) => 1 - (1 - low[i]) * (has(mid[i]) ? 1 - BASE.mid * mid[i] : 1) * (has(high[i]) ? 1 - BASE.high * high[i] : 1));
-  if (!mh.length || !blocks.length || !has(low[0])) return { value: null, grade: null };
-  const canvas = mean(mh);
+    .map((i) => 1 - (1 - BASE.low * low[i]) * (has(mid[i]) ? 1 - BASE.mid * mid[i] : 1) * (has(high[i]) ? 1 - BASE.high * high[i] : 1));
+  if (!cover.length || !blocks.length || !has(low[0])) return { value: null, grade: null };
+  const canvas = mean(cover);
   const totals = near.map((i) => total[i]).filter(has);
   const [start, floor] = BASE.overcast;
   const t = totals.length ? mean(totals) : 0;
   const gaps = t <= start ? 1 : 1 - (1 - floor) * Math.min(1, (t - start) / (1 - start));
   const path_clear = 1 - (0.5 * Math.max(...blocks) + 0.5 * mean(blocks));
-  const view = 1 - 0.7 * low[0];
+  const view = 1 - BASE.view * low[0];
   const value = Math.min(1, canvas / BASE.saturation) * gaps * path_clear * view;
   return { value, grade: countGe(value, BASE.grades), canvas, gaps, path_clear, view };
 }

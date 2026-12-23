@@ -17,6 +17,7 @@ Yuuyake（夕焼け）：面向日本的朝霞 / 晚霞（火烧云）预测。�
 | [docs/research/japan-forecast-roadmap.md](docs/research/japan-forecast-roadmap.md) | 日本数据源、物理与标定路线、CV 标注方案、法律要点 |
 | [docs/research/evaluation-2026-12-18.md](docs/research/evaluation-2026-12-18.md) | 第一次回顾评估：标签质量、三种方法与两个气象模型的成绩、打分粒度、基线改法试验 |
 | [docs/research/analysis-2026-12-22.md](docs/research/analysis-2026-12-22.md) | ECMWF 与 MSM 的取舍、采集窗口是否截断最佳时间、单点推测的调用量和耗时 |
+| [docs/research/analysis-2026-12-23.md](docs/research/analysis-2026-12-23.md) | 本站基线的优化：v1 的问题、推荐的 v2 参数和样本外核对 |
 
 ## 仓库结构
 

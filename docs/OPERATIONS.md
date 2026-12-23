@@ -97,7 +97,7 @@ journalctl -u yuuyake-forecast -n 30 --no-pager
 - Open-Meteo 免费层每天 10,000 次调用（按 IP 计，按 UTC 日重置）。一次发布约 1,840 次（ECMWF 约 1,790、气溶胶 50），每天两次约 3,670 次，所以**补算、重做每天最多两次发布**。
 - `backfill`、`redo`、带 `--at` 的 `issue` 会先查用量账本：今天已用 + 这次 + 当天剩下的定时发布超过 `daily_budget`（`config/forecast.toml`，默认 9,000）就跳过并以退出码 2 结束，第二天再跑同一条命令会接着做。定时发布本身不受这个限制。
 - 每分钟的额度按响应头节流；遇到「每小时 / 每天额度用完」的 429 直接报错，不在原地等。
-- `redo` 不覆盖原存档，结果写成同目录的 `<发布时刻>.redo.json.gz`；网页和 `evaluate` 同一发布时刻只用一份（重做的优先）。只重算本站基线时直接用存档里的输入，不调用 Open-Meteo。
+- `redo` 不覆盖原存档，结果写成同目录的 `<发布时刻>.redo.json.gz`；网页和 `evaluate` 同一发布时刻只用一份（重做的优先）。本站基线改版时直接用存档里的输入重算，不调用 Open-Meteo，另外两种方法的结果原样保留。
 - 免费层只限非商业用途。如果以后对外提供带订阅或广告的服务，要先换付费套餐或自建 Open-Meteo。对外展示要注明「Weather data by Open-Meteo.com」。
 - 某个模式最新一次运行取不到时，自动退回上一个周期；`forecast show` 和存档里的 `models` 一栏写着实际用的是哪一次运行。全部失败时单元退出码为 1，Dashboard 上会显示失败。
 - 2026-12-22 起不再用 MSM。要再和它比较时：复制一份 `config/forecast.toml`，`models` 加上 `"jma_msm"`，用 `YUUYAKE_DATA_DIR` 指到单独的目录，再跑 `forecast backfill --forecast-config <那份配置>`，不要写进线上存档。两个模型一次发布约 3,570 次，用量账本也是分开的，要自己留出线上当天的约 3,670 次。

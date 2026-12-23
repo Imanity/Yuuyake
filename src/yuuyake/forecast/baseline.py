@@ -5,19 +5,23 @@
 2. 给出一个可解释、可复现的基线分数，后面每一版模型都和它比。
 
 思路（参考 Skyglow / sunsetglow 的物理直觉，独立实现）：
-- 画布：观测点和太阳方向 50 km 以内的中、高云。没有云就没有东西可以被染红；
+- 画布：观测点和太阳方向 50 km 以内的云，低、中、高云都算。没有云就没有东西可以被染红，但有一点就够；
 - 缝隙：近处总云量接近满天时，阳光找不到缝隙照到云底，云层又往往很厚，画面是灰的；
-- 光路：太阳方向 100–300 km 的云会挡住掠射过来的阳光。低云直接挡光；
-  中云在 300 km 处仍然很多，说明云层一直延伸到更远处，光线在 450 km 以外重新抬升时会再穿过它（见 geometry.ray_height_km），
-  所以也算挡光，权重低一些；卷云很薄，只算一点；
-- 视线：观测点头顶的低云会挡住看向中高云的视线。
+- 光路：太阳方向 100–300 km 的云会挡住掠射过来的阳光。远处中、高云很多，说明云层一直延伸到更远处，
+  光线在 450 km 以外重新抬升时会再穿过它（见 geometry.ray_height_km）；头顶有云、天边开缝时最容易出霞；
+- 视线：观测点头顶的低云会挡住视线，满天低云时什么都看不到。
 
 另有一个「只看云量」的朴素基线：总云量 50% 左右最好，作为最低对照。
 
 版本：
 - v0（2026-12-12 起）：光路只看远处低云。12/13 满天中高云、一直延伸到太阳方向 300 km 以外的阴天，
   被打成了 3–4 级，实况是灰的；
-- v1（2026-12-13 写成）：加上「缝隙」和远处中、高云挡光两项。v1 只用 v0 存档里已有的输入，旧存档可以零调用重算。
+- v1（2026-12-13 写成）：加上「缝隙」和远处中、高云挡光两项。v1 只用 v0 存档里已有的输入，旧存档可以零调用重算；
+- v2（2026-12-23）：用 11 天的相机标签核对，v1 的「中高云越多越好」方向是反的，排序能力接近随机。低云也算画布，
+  有一点云就算够；远处中、高云挡光更重，低云更轻；头顶低云扣分更重；等级阈值重定。形式和输入都不变。
+  参数的来历和样本外核对见 docs/research/analysis-2026-12-23.md。只有冬季数据，换季要复查。
+
+参数改动时 web/js/glow.js 里的 BASE 要一起改（tests/test_point.py 会比对）。
 """
 
 from __future__ import annotations
@@ -25,12 +29,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from statistics import mean
 
-VERSION = "baseline-v1"
-GRADE_THRESHOLDS = (0.10, 0.25, 0.45, 0.65)  # glow → 0–4 级
-CANVAS_SATURATION = 0.6  # 中高云覆盖到 60% 就足够当画布
+VERSION = "baseline-v2"
+GRADE_THRESHOLDS = (0.10, 0.50, 0.75, 0.90)  # glow → 0–4 级；3、4 级还没有足够的实况支撑，是暂定值
+CANVAS_SATURATION = 0.15  # 近处的云覆盖到 15% 就足够当画布
 NEAR_KM = 50.0
 FAR_KM = (100.0, 300.0)
-FAR_BLOCK = {"low": 1.0, "mid": 0.7, "high": 0.2}  # 远处各层云挡光的权重
+FAR_BLOCK = {"low": 0.5, "mid": 1.0, "high": 0.5}  # 远处各层云挡光的权重
+VIEW_BLOCK = 1.0  # 头顶低云挡视线的权重
 OVERCAST = (0.85, 0.35)  # 近处总云量超过 85% 后，画布打折，到满天时只剩 35%
 
 
@@ -71,7 +76,7 @@ def gaps_factor(total_near: list[float]) -> float:
 
 def far_block(low: float, mid: float | None, high: float | None) -> float:
     """远处一个点上的挡光程度（0–1）：各层按权重叠加。"""
-    clear = 1.0 - low
+    clear = 1.0 - FAR_BLOCK["low"] * low
     if mid is not None:
         clear *= 1.0 - FAR_BLOCK["mid"] * mid
     if high is not None:
@@ -86,13 +91,13 @@ def score_path(distances_km: list[float], low: list, mid: list, high: list, tota
     far = [i for i, d in enumerate(distances_km) if FAR_KM[0] <= d <= FAR_KM[1]]
     naive = None if total[0] is None else max(0.0, 1.0 - abs(total[0] - 0.5) / 0.5)
 
-    mh = [1 - (1 - mid[i]) * (1 - high[i]) for i in near if mid[i] is not None and high[i] is not None]
+    cover = [1 - (1 - low[i]) * (1 - mid[i]) * (1 - high[i]) for i in near if None not in (low[i], mid[i], high[i])]
     blocks = [far_block(low[i], mid[i], high[i]) for i in far if low[i] is not None]
-    if not mh or not blocks or low[0] is None:
+    if not cover or not blocks or low[0] is None:
         return Score(None, None, naive=naive)
-    canvas = mean(mh)
+    canvas = mean(cover)
     gaps = gaps_factor([total[i] for i in near if total[i] is not None])
     path_clear = 1.0 - (0.5 * max(blocks) + 0.5 * mean(blocks))
-    view = 1.0 - 0.7 * low[0]
+    view = 1.0 - VIEW_BLOCK * low[0]
     glow = min(1.0, canvas / CANVAS_SATURATION) * gaps * path_clear * view
     return Score(glow, grade_of(glow), canvas, gaps, path_clear, view, naive)

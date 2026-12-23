@@ -425,7 +425,7 @@ export async function mount(root, params, nav) {
         : el("p.muted", "还没有发布过推测。"),
       el(
         "p.small.muted",
-        "本站基线 baseline-v1 起把满天阴云和远处的中高云也算作挡光（v0 会把阴天误判成好天）。Skyglow 式、sunsetglow 式是按两个开源项目的方法在本站重写的对照组，说明见",
+        "本站基线 2026 年 12 月 23 日起用 baseline-v2，旧的推测也按它重算过。它的参数是按 12 月 12 日到 22 日的画面定的，这段时间的成绩会偏好，之后的才算真正的检验。Skyglow 式、sunsetglow 式是按两个开源项目的方法在本站重写的对照组，说明见",
         el("a", { href: "#/about" }, "说明页"),
         "。重算过的旧发布按重算后的版本计。",
       ),

@@ -426,12 +426,12 @@ def _r(x: float | None) -> float | None:
 
 
 def rescore_baseline(doc: dict, *, now: datetime | None = None) -> dict:
-    """只用存档里的输入重算本站基线（不调用 Open-Meteo），得到 schema 2 的存档；其他方法留空。"""
+    """只用存档里的输入重算本站基线（不调用 Open-Meteo），得到 schema 2 的存档；存档里已有的其他方法原样保留。"""
     now = now or utcnow()
     dists = doc["distances_km"]
     events = []
     for ev in doc["events"]:
-        guesses = {"yuuyake": {}}
+        guesses = {"yuuyake": {}} | {m: v for m, v in (ev.get("guesses") or {}).items() if m != "yuuyake"}
         for fam, row in (ev.get("inputs") or {}).items():
             s = baseline.score_path(dists, row["low"], row["mid"], row["high"], row["total"])
             guesses["yuuyake"][fam] = _baseline_guess(s)
@@ -442,18 +442,19 @@ def rescore_baseline(doc: dict, *, now: datetime | None = None) -> dict:
     return {
         **{k: v for k, v in doc.items() if k not in ("method", "events", "models")},
         "schema": SCHEMA,
-        "methods": {"yuuyake": baseline.VERSION},
+        "methods": versions(doc) | {"yuuyake": baseline.VERSION},
         "kind": doc.get("kind"),
         "created_utc": iso_utc(now),
         "models": models,
         "calls": 0.0,
-        "redo_of": _origin(doc),
+        "redo_of": origin(doc),
         "events": events,
     }
 
 
-def _origin(doc: dict) -> dict:
-    return {"created_utc": doc.get("created_utc"), "kind": doc.get("kind"), "methods": versions(doc)}
+def origin(doc: dict) -> dict:
+    """重做的来源：一直指向最初的存档，重做过的再重做也不变。"""
+    return doc.get("redo_of") or {"created_utc": doc.get("created_utc"), "kind": doc.get("kind"), "methods": versions(doc)}
 
 
 def archive_rank(doc: dict) -> tuple:

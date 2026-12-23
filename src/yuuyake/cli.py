@@ -269,6 +269,7 @@ def cmd_forecast_redo(args, settings: Settings) -> int:
         estimate_calls,
         issue_forecast,
         load_forecast_config,
+        origin,
         read_archive,
         record_usage,
         rescore_baseline,
@@ -293,8 +294,7 @@ def cmd_forecast_redo(args, settings: Settings) -> int:
         if not todo:
             continue
         issued = datetime.fromisoformat(doc["issued_utc"].replace("Z", "+00:00"))
-        only_baseline = set(todo) <= {"yuuyake"} and all("inputs" in e for e in doc["events"]) and set(have) <= {"yuuyake"}
-        if only_baseline:
+        if set(todo) <= {"yuuyake"} and all("inputs" in e for e in doc["events"]):
             print(f"{doc['issued_utc']}: 用存档里的输入重算本站基线（不调用 Open-Meteo）")
             if not args.dry_run:
                 new = rescore_baseline(doc)
@@ -312,7 +312,7 @@ def cmd_forecast_redo(args, settings: Settings) -> int:
             return 2
         api = api or _forecast_api(settings, cfg)
         new = issue_forecast(cameras, settings, sub_cfg, api, issued)
-        new["redo_of"] = {"created_utc": doc.get("created_utc"), "kind": doc.get("kind"), "methods": have}
+        new["redo_of"] = origin(doc)
         path = write_archive(settings.data_dir, new, redo=True)
         record_usage(settings.data_dir, new, "redo")
         _report(new, path)

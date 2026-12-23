@@ -7,7 +7,7 @@ models = ["ecmwf_ifs"]
 # 推测方法：本站基线、Skyglow 式、sunsetglow 式（见 src/yuuyake/forecast/methods.py）。
 methods = ["yuuyake", "skyglow", "sunsetglow"]
 # 本站基线：沿太阳方位角的采样距离（km），第一个必须是 0（观测点本身）。
-# 近处（≤50 km）看中高云能不能当画布，远处（100–300 km）看云会不会挡住掠射的阳光。
+# 近处（≤50 km）看有没有云当画布，远处（100–300 km）看云会不会挡住掠射的阳光。
 distances_km = [0, 25, 50, 100, 200, 300]
 # sunsetglow 式：截面上取气压层云量的位置（km，正为太阳方向），必须包含 0。
 section_km = [-300, -200, -150, -100, -50, 0, 50, 100, 150, 200, 300, 400, 500, 600, 700]
